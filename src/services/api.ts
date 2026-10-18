@@ -1,5 +1,7 @@
 // Production backend URL link
 export const BACKEND_URL = 'https://swifthr.shop';
+// Development backend URL link
+// export const BACKEND_URL = 'http://localhost:5000';
 
 
 const FETCH_HEADERS = {
