@@ -17,6 +17,7 @@ import { Icon, IconName } from '../components/Icon';
 import { FaceRegistrationModal } from '../components/FaceRegistrationModal';
 import { HomeHeroBannerCarousel } from '../components/HomeHeroBannerCarousel';
 import { useAppContext } from '../context/AppContext';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 const GREETING_CARD_WIDTH = width - 32;
@@ -79,6 +80,11 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
   // Swift Roster resolution for today
   const todayRoster = (roster || []).find(
     (r: any) => (r.employeeId === currentUser?.id || r.empCode === currentUser?.empCode) && r.date === todayStr
+  );
+
+  const resolvedShift = useMemo(
+    () => resolveEmployeeShift(currentUser, companyConfig, roster),
+    [currentUser, companyConfig, roster]
   );
 
   const isRosterWeeklyOff = useMemo(() => {
@@ -202,7 +208,7 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
                       ? 'Weekly Off'
                       : todayRoster?.shiftName
                         ? todayRoster.shiftName
-                        : (currentUser?.shift ? currentUser.shift.split(' ')[0] + ' Shift' : 'Regular Shift')}
+                        : `${resolvedShift.name} Shift`}
                   </Text>
                 </View>
                 <View style={styles.dateBadge}>

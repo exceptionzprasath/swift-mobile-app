@@ -24,6 +24,7 @@ import { Icon } from '../components/Icon';
 import { FaceRegistrationModal } from '../components/FaceRegistrationModal';
 import { useAppContext } from '../context/AppContext';
 import { verifyOfficeWifiBSSID } from '../services/api';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 const GOOGLE_MAPS_API_KEY = "AIzaSyAs3nkKoCsndZiXeV6oh0PvRLL7FpMiZ4k";
@@ -177,17 +178,24 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const todayRoster = (roster || []).find(
-    (r: any) => r.employeeId === currentUser?.id && r.date === todayStr
+    (r: any) =>
+      (r.employeeId === currentUser?.id ||
+        (currentUser?.empCode && (r.empCode === currentUser.empCode || r.employeeId === currentUser.empCode)) ||
+        (currentUser?.name && r.employeeName === currentUser.name)) &&
+      r.date === todayStr
   );
 
-  const shiftList = companyConfig?.shifts || [];
-  const effectiveShiftId = todayRoster ? todayRoster.shiftId : currentUser?.shiftId;
-  const assignedShift = shiftList.find((s: any) => s.id === effectiveShiftId) || shiftList[0] || { start: '09:00', end: '18:00', name: 'General Shift 4.30' };
-  const shiftStartStr = todayRoster?.shiftStart || assignedShift.start || '09:00';
-  const graceTimeSetting = todayRoster?.graceTime || currentUser?.graceTime || assignedShift.graceTime || '15';
-  const afternoonGraceSetting = todayRoster?.afternoonGraceTime || currentUser?.afternoonGraceTime || assignedShift.afternoonGraceTime || '15';
-  const allowHalfDayLogin = (todayRoster?.allowHalfDayLogin ?? currentUser?.allowHalfDayLogin ?? assignedShift.allowHalfDayLogin) !== false;
-  const halfDayLoginTimeStr = todayRoster?.halfDayLoginTime || currentUser?.halfDayLoginTime || assignedShift.halfDayLoginTime || '12:00';
+  const resolvedShift = useMemo(
+    () => resolveEmployeeShift(currentUser, companyConfig, roster),
+    [currentUser, companyConfig, roster]
+  );
+  const assignedShift = resolvedShift;
+  const shiftStartStr = resolvedShift.start;
+  const shiftEndStr = resolvedShift.end;
+  const graceTimeSetting = resolvedShift.graceTime;
+  const afternoonGraceSetting = resolvedShift.afternoonGraceTime;
+  const allowHalfDayLogin = resolvedShift.allowHalfDayLogin;
+  const halfDayLoginTimeStr = resolvedShift.halfDayLoginTime;
 
   const isRosterWeeklyOff = useMemo(() => {
     if (todayRoster) {
@@ -232,6 +240,19 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       };
     }
 
+    if (resolvedShift.isFlexibleGrace) {
+      return {
+        isAllowed: true,
+        reason: 'flexible_grace',
+        message: `${resolvedShift.name} Shift Active (Flexible Grace). Check-in enabled.`,
+        isAfternoonSession: false,
+        isLate: false,
+        lateMins: 0,
+        unlocksAt: undefined,
+        isWeeklyOff: false,
+      };
+    }
+
     const now = new Date();
     const currentMins = now.getHours() * 60 + now.getMinutes();
 
@@ -257,8 +278,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
           isAllowed: true,
           reason: 'morning_grace_valid',
           message: isMorningFlexible
-            ? 'Morning Punch Active (Flexible Grace - No cutoff).'
-            : `Morning Punch Active (${minsRemaining}m grace left before ${cutoffFormatted}).`,
+            ? `${resolvedShift.name} Shift Active (Flexible Grace - No cutoff).`
+            : `${resolvedShift.name} Shift Active (${minsRemaining}m grace left before ${cutoffFormatted}).`,
           isAfternoonSession: false,
           isLate: false,
           lateMins: 0,
@@ -311,6 +332,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   }, [
     isClockedIn,
     isRosterWeeklyOff,
+    resolvedShift,
     shiftStartStr,
     graceTimeSetting,
     afternoonGraceSetting,
@@ -1140,6 +1162,59 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
             </View>
 
             <View style={[styles.scannerCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+              {/* Shift Detail Pill */}
+              <View
+                style={[
+                  styles.shiftInfoCard,
+                  {
+                    backgroundColor: theme.isDark ? '#0f172a' : '#f0fdf4',
+                    borderColor: theme.isDark ? '#1e293b' : '#bbf7d0',
+                  },
+                ]}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                    <View style={[styles.shiftIconBox, { backgroundColor: theme.isDark ? '#14532d50' : '#dcfce7' }]}>
+                      <Icon name="clock" size={17} color="#16a34a" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={[styles.shiftCardTitle, { color: theme.textPrimary }]}>
+                          {resolvedShift.name} Shift
+                        </Text>
+                        {resolvedShift.isFromRoster && (
+                          <View style={styles.rosterBadge}>
+                            <Text style={styles.rosterBadgeText}>ROSTER</Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text style={[styles.shiftCardTimings, { color: theme.textMuted }]}>
+                        Timings: {resolvedShift.start} – {resolvedShift.end}
+                      </Text>
+                    </View>
+                  </View>
+                  <View
+                    style={[
+                      styles.shiftGraceBadge,
+                      {
+                        backgroundColor: resolvedShift.isFlexibleGrace
+                          ? (theme.isDark ? '#16653440' : '#dcfce7')
+                          : (theme.isDark ? '#1e293b' : '#f1f5f9'),
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.shiftGraceText,
+                        { color: resolvedShift.isFlexibleGrace ? '#16a34a' : theme.textMuted },
+                      ]}
+                    >
+                      {resolvedShift.isFlexibleGrace ? 'Flexible Grace' : `Grace: ${resolvedShift.graceTime}m`}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+
               {punctualityStatus.isWeeklyOff && (
                 <View
                   style={{
@@ -2134,6 +2209,51 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 20,
     borderWidth: 1,
+  },
+  shiftInfoCard: {
+    width: '100%',
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 12,
+    marginBottom: 14,
+  },
+  shiftIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  shiftCardTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  shiftCardTimings: {
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  rosterBadge: {
+    backgroundColor: '#0284c720',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+    borderWidth: 0.5,
+    borderColor: '#0284c750',
+  },
+  rosterBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#0284c7',
+  },
+  shiftGraceBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  shiftGraceText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   cameraBox: {
     width: '100%',

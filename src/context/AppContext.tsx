@@ -2,9 +2,11 @@ import React, { createContext, useContext, useState, useEffect, useRef } from 'r
 import { AppState, AppStateStatus, Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { fetchInitialState, mutateTable, verifyFace, registerFace, uploadFile, checkEmployeeStatus, BACKEND_URL } from '../services/api';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const AUTH_USER_KEY = '@swift_auth_user';
 const AUTH_TENANT_KEY = '@swift_tenant_id';
+const AUTH_CONFIG_KEY = '@swift_company_config';
 
 export interface FamilyMember {
   name: string;
@@ -160,6 +162,13 @@ export interface Employee {
     branchId?: string;
     notes?: string;
   }>;
+  leaveBalances?: {
+    CL?: number;
+    SL?: number;
+    EL?: number;
+    [k: string]: number | undefined;
+  };
+  qualifyingWorkingDaysCounter?: number;
 }
 
 export interface EmployeeDocument {
@@ -668,10 +677,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const restoreSession = async () => {
       try {
-        const [savedUserJson, savedTenant] = await Promise.all([
+        const [savedUserJson, savedTenant, savedConfigJson] = await Promise.all([
           AsyncStorage.getItem(AUTH_USER_KEY),
           AsyncStorage.getItem(AUTH_TENANT_KEY),
+          AsyncStorage.getItem(AUTH_CONFIG_KEY),
         ]);
+
+        if (savedConfigJson) {
+          try {
+            const parsedConfig = JSON.parse(savedConfigJson);
+            setCompanyConfig(parsedConfig);
+          } catch (e) {}
+        }
 
         if (savedUserJson) {
           const parsedUser: Employee = JSON.parse(savedUserJson);
@@ -730,15 +747,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const companyName = data?.companyName || data?.config?.companyName || data?.company?.companyName || currentUser?.companyName;
-    setCompanyConfig((prev: any) => ({
-      ...(prev || {}),
+    const mergedConfig = {
+      ...(companyConfig || {}),
       ...(data || {}),
       ...(data?.config || {}),
       ...(data?.company || {}),
       ...(data?.settings || {}),
       ...(data?.branding || {}),
-      companyName: companyName || prev?.companyName || 'SWIFT HRMS',
-    }));
+      companyName: companyName || companyConfig?.companyName || 'SWIFT HRMS',
+    };
+    setCompanyConfig(mergedConfig);
+    AsyncStorage.setItem(AUTH_CONFIG_KEY, JSON.stringify(mergedConfig)).catch(() => {});
 
     // Synchronize currentUser with the latest record from backend
     setCurrentUser((prev) => {
@@ -867,6 +886,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           bankAccount: found.bankAccount || (found.bankAcc ? `Bank A/C: ${found.bankAcc}` : (found.bankName ? `${found.bankName}` : undefined)),
           panNumber: found.panNumber || found.pan,
           basic: found.basic || 0,
+          leaveBalances: found.leaveBalances,
+          qualifyingWorkingDaysCounter: found.qualifyingWorkingDaysCounter,
         };
 
         setCurrentUser(authenticatedEmployee);
@@ -980,23 +1001,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const timeStr = formatPunchTime(d);
     const photoToSave = (faceResult?.url && faceResult.url.startsWith('http')) ? faceResult.url : photoDataUrl;
 
-    // Evaluate punctuality & late status based on roster/shift config
-    const shiftList = companyConfig?.shifts || [];
-    const effectiveShiftId = todayRoster ? todayRoster.shiftId : currentUser?.shiftId;
-    const assignedShift = shiftList.find((s: any) => s.id === effectiveShiftId) || shiftList[0] || { start: '09:00', end: '18:00' };
-    const shiftStartStr = todayRoster?.shiftStart || currentUser?.shiftStart || assignedShift?.start || '09:00';
-    const graceSetting = todayRoster?.graceTime || currentUser?.graceTime || assignedShift?.graceTime || '15';
-    const halfDayLoginTimeStr = todayRoster?.halfDayLoginTime || currentUser?.halfDayLoginTime || assignedShift?.halfDayLoginTime || '12:00';
+    // Evaluate punctuality & late status based on resolved shift
+    const resolvedShift = resolveEmployeeShift(currentUser, companyConfig, roster);
+    const shiftStartStr = resolvedShift.start;
+    const graceSetting = resolvedShift.graceTime;
+    const halfDayLoginTimeStr = resolvedShift.halfDayLoginTime;
+    const shiftEndStr = resolvedShift.end;
 
     const [startH, startM] = shiftStartStr.split(':').map((x: string) => parseInt(x, 10) || 0);
     const shiftStartMins = startH * 60 + startM;
-    const morningGraceMins = graceSetting === 'always' ? 9999 : (parseInt(graceSetting, 10) || 15);
+    const morningGraceMins = resolvedShift.isFlexibleGrace ? 9999 : (parseInt(graceSetting, 10) || 15);
     const morningCutoffMins = shiftStartMins + morningGraceMins;
 
     const [halfH, halfM] = halfDayLoginTimeStr.split(':').map((x: string) => parseInt(x, 10) || 0);
     const halfDayMins = halfH * 60 + halfM;
 
-    const shiftEndStr = todayRoster?.shiftEnd || currentUser?.shiftEnd || assignedShift?.end || '18:00';
     const [endH, endM] = shiftEndStr.split(':').map((x: string) => parseInt(x, 10) || 0);
     const shiftEndMins = endH * 60 + endM;
 
@@ -1006,8 +1025,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let punctualityTag: 'on-time' | 'within-grace' | 'late' | 'half-day' | 'invalid_punch' = 'on-time';
     let lateByMinutes: number | undefined = undefined;
 
-    if (currentMins >= shiftEndMins) {
-      // Punched in after shift period has ended (e.g., 9:26 PM for 09:00 - 18:00 shift)
+    if (resolvedShift.isFlexibleGrace) {
+      computedStatus = 'present';
+      punctualityTag = 'within-grace';
+      lateByMinutes = 0;
+    } else if (shiftEndMins > shiftStartMins && currentMins >= shiftEndMins) {
+      // Punched in after daytime shift period has ended (e.g., 9:26 PM for 09:00 - 18:00 shift)
       computedStatus = 'absent';
       punctualityTag = 'invalid_punch';
       lateByMinutes = currentMins - shiftStartMins;
@@ -1101,21 +1124,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const checkInTime = existing.checkIn || existing.clockIn || timeStr;
       const hours = calculateHoursWorked(checkInTime, timeStr);
 
-      const todayRoster = (roster || []).find(
-        (r: any) => (r.employeeId === empId || (currentUser?.empCode && r.empCode === currentUser.empCode)) && r.date === localToday
-      );
-
-      const effectiveShiftId = todayRoster?.shiftId || currentUser?.shiftId || 'shift-1';
-      const shiftList = companyConfig?.shifts || [
-        { id: 'shift-1', name: 'General Shift 4.30', start: '09:00', end: '16:30', graceTime: '15' },
-        { id: 'shift-2', name: 'Day Shift 6.00', start: '09:00', end: '18:00', graceTime: '15' },
-      ];
-      const assignedShift = shiftList.find((s: any) => s.id === effectiveShiftId) || shiftList[0] || { start: '09:00', end: '16:30' };
-      const shiftEndStr = todayRoster?.shiftEnd || currentUser?.shiftEnd || assignedShift?.end || '16:30';
+      const resolvedShift = resolveEmployeeShift(currentUser, companyConfig, roster);
+      const shiftEndStr = resolvedShift.end || '18:00';
       const [endH, endM] = shiftEndStr.split(':').map((x: string) => parseInt(x, 10) || 0);
       const shiftEndMins = endH * 60 + endM;
       const currentMins = d.getHours() * 60 + d.getMinutes();
-      const isEarlyOut = shiftEndMins > 0 && currentMins < shiftEndMins;
+      const isEarlyOut = !resolvedShift.isFlexibleGrace && shiftEndMins > 0 && currentMins < shiftEndMins;
       const earlyOutByMins = isEarlyOut ? shiftEndMins - currentMins : undefined;
 
       let newStatus = existing.status;
