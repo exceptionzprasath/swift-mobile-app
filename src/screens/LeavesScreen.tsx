@@ -157,7 +157,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
   const { leaves, applyLeave, actOnLeave, canApproveLeaves, refreshData, currentUser, companyConfig } = useAppContext();
 
   const [requestType, setRequestType] = useState<'leave' | 'permission'>('leave');
-  const [leaveCategory, setLeaveCategory] = useState<'Casual' | 'Sick' | 'Earned' | 'LOP'>('Casual');
+  const [leaveCategory, setLeaveCategory] = useState<string>('Casual');
   const [leaveDurationType, setLeaveDurationType] = useState<'single' | 'half' | 'range'>('single');
   const [halfDaySession, setHalfDaySession] = useState<'Morning (1st Half)' | 'Afternoon (2nd Half)'>('Morning (1st Half)');
 
@@ -264,9 +264,52 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     .filter((l) => l.type.toLowerCase().includes('lop') || l.type.toLowerCase().includes('loss'))
     .reduce((sum, l) => sum + (parseFloat(l.days) || 1), 0);
 
-  const totalCasual = companyConfig?.leaveQuota?.casual || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('casual'))?.days || 12;
-  const totalSick = companyConfig?.leaveQuota?.sick || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('sick'))?.days || 8;
-  const totalEarned = companyConfig?.leaveQuota?.earned || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('earned'))?.days || 15;
+  // Custom company-configured leaves (excluding built-in CL, SL, EL)
+  const customConfiguredLeaves = useMemo(() => {
+    const raw: any[] = (companyConfig as any)?.leaveTypes || [];
+    return raw.filter(
+      (lt: any) =>
+        lt.isCustom ||
+        (!['cl', 'sl', 'el'].includes(String(lt.id || '').toLowerCase()) &&
+          !['CL', 'SL', 'EL'].includes(String(lt.code || '').toUpperCase()))
+    );
+  }, [companyConfig]);
+
+  // Check for admin-configured personalized leave balances on employee record
+  const customCL = currentUser?.leaveBalances?.CL !== undefined ? Number(currentUser.leaveBalances.CL) : null;
+  const customSL = currentUser?.leaveBalances?.SL !== undefined ? Number(currentUser.leaveBalances.SL) : null;
+  const customEL = currentUser?.leaveBalances?.EL !== undefined ? Number(currentUser.leaveBalances.EL) : null;
+
+  const defaultTotalCasual = companyConfig?.leaveQuota?.casual || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('casual'))?.days || 12;
+  const defaultTotalSick = companyConfig?.leaveQuota?.sick || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('sick'))?.days || 8;
+  const defaultTotalEarned = companyConfig?.leaveQuota?.earned || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('earned'))?.days || 15;
+
+  const totalCasual = customCL !== null ? Math.max(customCL + usedCasual, defaultTotalCasual) : defaultTotalCasual;
+  const totalSick = customSL !== null ? Math.max(customSL + usedSick, defaultTotalSick) : defaultTotalSick;
+  const totalEarned = customEL !== null ? Math.max(customEL + usedEarned, defaultTotalEarned) : defaultTotalEarned;
+
+  // Custom leave balance resolver
+  const getCustomLeaveBalance = (catNameOrCode: string) => {
+    const matched = customConfiguredLeaves.find(
+      (lt: any) =>
+        lt.name?.toLowerCase() === catNameOrCode.toLowerCase() ||
+        lt.code?.toUpperCase() === catNameOrCode.toUpperCase()
+    );
+    if (!matched) return { total: 0, balance: 0, used: 0 };
+    const code = String(matched.code || matched.id).toUpperCase();
+    const used = userApprovedLeaves
+      .filter((l) => {
+        const t = (l.type || '').toLowerCase();
+        return t.includes(matched.name.toLowerCase().split(' ')[0]) || t.includes(code.toLowerCase());
+      })
+      .reduce((sum, l) => sum + (parseFloat(l.days) || 1), 0);
+    const customRecordBal =
+      currentUser?.leaveBalances?.[code] !== undefined ? Number(currentUser.leaveBalances[code]) : null;
+    const defaultTotal = matched.days || 10;
+    const total = customRecordBal !== null ? Math.max(customRecordBal + used, defaultTotal) : defaultTotal;
+    const balance = customRecordBal !== null ? Math.max(0, customRecordBal) : Math.max(0, total - used);
+    return { total, balance, used };
+  };
 
   // Permission quota: read from separate permissionTypes first, fallback to configured leaveType or legacy permissionQuota
   const activePermissionType = (companyConfig as any)?.permissionTypes?.[0] ||
@@ -295,9 +338,9 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     return sum + parsed;
   }, 0);
 
-  const casualBal = Math.max(0, totalCasual - usedCasual);
-  const sickBal = Math.max(0, totalSick - usedSick);
-  const earnedBal = Math.max(0, totalEarned - usedEarned);
+  const casualBal = customCL !== null ? Math.max(0, customCL) : Math.max(0, totalCasual - usedCasual);
+  const sickBal = customSL !== null ? Math.max(0, customSL) : Math.max(0, totalSick - usedSick);
+  const earnedBal = customEL !== null ? Math.max(0, customEL) : Math.max(0, totalEarned - usedEarned);
   const permBal = Math.max(0, totalPermission - usedPermission);
 
   // Determine remaining balance for the currently selected leave type/category
@@ -307,7 +350,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     if (leaveCategory === 'Sick') return sickBal;
     if (leaveCategory === 'Earned') return earnedBal;
     if (leaveCategory === 'LOP') return 999;
-    return 0;
+    return getCustomLeaveBalance(leaveCategory).balance;
   })();
   const currentLeaveTotal = (() => {
     if (requestType === 'permission') return totalPermission;
@@ -315,7 +358,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     if (leaveCategory === 'Sick') return totalSick;
     if (leaveCategory === 'Earned') return totalEarned;
     if (leaveCategory === 'LOP') return usedLOP;
-    return 0;
+    return getCustomLeaveBalance(leaveCategory).total;
   })();
   const isBalanceExhausted = leaveCategory === 'LOP' ? false : currentLeaveBalance <= 0;
 
@@ -483,7 +526,16 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     let daysStr = '';
 
     if (requestType === 'leave') {
-      typeStr = leaveCategory === 'LOP' ? 'Loss of Pay (LOP) Leave' : `${leaveCategory} Leave`;
+      if (leaveCategory === 'LOP') {
+        typeStr = 'Loss of Pay (LOP) Leave';
+      } else if (['Casual', 'Sick', 'Earned'].includes(leaveCategory)) {
+        typeStr = `${leaveCategory} Leave`;
+      } else {
+        const matched = customConfiguredLeaves.find(
+          (lt: any) => lt.name === leaveCategory || lt.code === leaveCategory
+        );
+        typeStr = matched ? `${matched.name} (${(matched.code || matched.id).toUpperCase()})` : `${leaveCategory} Leave`;
+      }
       if (leaveDurationType === 'single') {
         datesStr = formatDate(startDate);
         daysStr = '1 Day';
@@ -682,27 +734,29 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             <View style={{ opacity: isLeaveEligible ? 1 : 0.6 }}>
               <Text style={[styles.gridSectionLabel, { color: theme.textMuted }]}>Choose Category &amp; Mode</Text>
               <View style={styles.grid3x2}>
-                {/* Row 1: 4 Leave Categories */}
+                {/* Row 1: Leave Categories (Standard + Custom) */}
                 <View style={styles.gridRow}>
-                  {(['Casual', 'Sick', 'Earned', 'LOP'] as const).map((cat) => {
-                    const isSelected = leaveCategory === cat;
-                    const catColor =
-                      cat === 'Casual'
-                        ? theme.primary
-                        : cat === 'Sick'
-                        ? theme.warning
-                        : cat === 'Earned'
-                        ? theme.success
-                        : '#f43f5e';
+                  {([
+                    { label: 'Casual (CL)', key: 'Casual', color: theme.primary },
+                    { label: 'Sick (SL)', key: 'Sick', color: theme.warning },
+                    { label: 'Earned (EL)', key: 'Earned', color: theme.success },
+                    ...customConfiguredLeaves.map((lt: any) => ({
+                      label: `${(lt.name || 'Custom').split(' ')[0]} (${String(lt.code || lt.id || 'C').toUpperCase()})`,
+                      key: lt.name,
+                      color: '#8b5cf6',
+                    })),
+                    { label: 'LOP', key: 'LOP', color: '#f43f5e' },
+                  ]).map((item) => {
+                    const isSelected = leaveCategory === item.key;
                     return (
                       <TouchableOpacity
-                        key={cat}
+                        key={item.key}
                         style={[
                           styles.gridChip,
                           { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
-                          isSelected && { backgroundColor: catColor, borderColor: catColor },
+                          isSelected && { backgroundColor: item.color, borderColor: item.color },
                         ]}
-                        onPress={() => isLeaveEligible && setLeaveCategory(cat)}
+                        onPress={() => isLeaveEligible && setLeaveCategory(item.key)}
                         disabled={!isLeaveEligible}
                         activeOpacity={0.75}
                       >
@@ -714,7 +768,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                           ]}
                           numberOfLines={1}
                         >
-                          {cat === 'LOP' ? 'LOP' : `${cat} (${cat === 'Casual' ? 'CL' : cat === 'Sick' ? 'SL' : 'EL'})`}
+                          {item.label}
                         </Text>
                       </TouchableOpacity>
                     );
@@ -1826,9 +1880,11 @@ const styles = StyleSheet.create({
   gridRow: {
     flexDirection: 'row',
     gap: 8,
+    flexWrap: 'wrap',
   },
   gridChip: {
     flex: 1,
+    minWidth: '22%',
     paddingVertical: 11,
     paddingHorizontal: 6,
     borderRadius: 12,
