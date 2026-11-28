@@ -981,11 +981,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       (r) => (r.employeeId === empId || r.empCode === currentUser?.empCode) && (r.date === localToday || r.date === todayStr)
     );
 
+    const dayOfWeek = d.getDay(); // 0 is Sunday, 6 is Saturday
+    const shiftList = companyConfig?.shifts || [];
+    const empShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
+    const isShiftSatWorking = empShift?.isSaturdayWorking !== false;
+
     // 1. Check if today is a designated Weekly Off or Holiday
-    const isRosterWeeklyOff =
+    let isRosterWeeklyOff =
       todayRoster?.shiftId === 'off' ||
       todayRoster?.shiftName === 'Weekly Off' ||
       todayRoster?.shiftName?.toLowerCase().includes('off');
+
+    if (dayOfWeek === 6 && isShiftSatWorking && (todayRoster?.shiftName === 'Weekly Off' || !todayRoster?.shiftName)) {
+      isRosterWeeklyOff = false;
+    }
 
     // 2. Check calendar holiday
     const matchedHoliday = (holidays || []).find(
@@ -994,7 +1003,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const isHoliday = Boolean(matchedHoliday);
 
     // 3. Check regular weekly off (Sunday / Saturday / Profile weekly off)
-    const dayOfWeek = d.getDay(); // 0 is Sunday, 6 is Saturday
     const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const currentDayName = dayNames[dayOfWeek];
 
@@ -1005,7 +1013,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       : ['Sunday'];
 
     const isProfileWeeklyOff = weeklyOffList.some(
-      (w: string) => w.toLowerCase() === currentDayName.toLowerCase()
+      (w: string) => w.toLowerCase() === currentDayName.toLowerCase() && !(dayOfWeek === 6 && isShiftSatWorking)
     );
 
     const isShiftSunOff = dayOfWeek === 0;

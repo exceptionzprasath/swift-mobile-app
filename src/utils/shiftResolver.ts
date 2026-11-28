@@ -38,7 +38,12 @@ export function resolveEmployeeShift(
   );
 
   const shiftList: any[] = companyConfig?.shifts || [];
-  const effectiveShiftId = todayRoster?.shiftId || currentUser?.shiftId;
+  let effectiveShiftId = todayRoster?.shiftId || currentUser?.shiftId || 'gen';
+
+  const baseShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
+  if (now.getDay() === 6 && baseShift?.isSaturdayWorking !== false && effectiveShiftId === 'off' && (!todayRoster?.shiftName || todayRoster?.shiftName === 'Weekly Off')) {
+    effectiveShiftId = baseShift?.id || 'gen';
+  }
 
   // 1. Match against configured shifts
   let matchedShift = shiftList.find(
