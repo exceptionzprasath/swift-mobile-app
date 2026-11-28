@@ -51,13 +51,13 @@ export async function mutateTable(table: string, item: any) {
 
     const data = await res.json();
     if (!res.ok) {
-      console.error(`[API] mutateTable(${table}) FAILED: status=${res.status}`, data);
-      return { success: false, error: data?.error || `HTTP ${res.status}` };
+      console.warn(`[API] mutateTable(${table}) REJECTED: status=${res.status}`, data);
+      return { success: false, error: data?.error || `HTTP ${res.status}`, code: data?.code };
     }
     console.log(`[API] mutateTable(${table}) SUCCESS`);
     return data;
   } catch (err: any) {
-    console.error(`[API] mutateTable(${table}) EXCEPTION:`, err?.message || err);
+    console.warn(`[API] mutateTable(${table}) EXCEPTION:`, err?.message || err);
     return { success: false, error: err?.message || 'Network error' };
   }
 }

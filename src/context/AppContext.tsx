@@ -488,7 +488,7 @@ export interface AppContextType {
   refreshData: () => Promise<void>;
   clockIn: (photoDataUrl?: string, verificationMethod?: string) => Promise<ClockResult>;
   clockOut: (photoDataUrl?: string, verificationMethod?: string) => Promise<ClockResult>;
-  applyLeave: (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>) => Promise<boolean>;
+  applyLeave: (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>) => Promise<{ success: boolean; error?: string; code?: string }>;
   actOnLeave: (leaveId: string, action: 'approve' | 'approve_forward' | 'approve_close' | 'reject' | 'escalate', comment?: string) => Promise<boolean>;
   actOnAttendanceRequest: (requestId: string, action: 'approve' | 'approve_forward' | 'approve_close' | 'reject' | 'escalate', comment?: string) => Promise<boolean>;
   applyUnifiedRequest: (params: {
@@ -1249,7 +1249,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const applyLeave = async (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>): Promise<boolean> => {
+  const applyLeave = async (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>): Promise<{ success: boolean; error?: string; code?: string }> => {
     const isLopRequest =
       request.type?.toLowerCase().includes('lop') || request.type?.toLowerCase().includes('loss');
 
@@ -1278,7 +1278,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const usedHrs = periodLeaves.reduce((s, l) => s + (parseFloat(l.days) || 1), 0);
         const requestedHrs = parseFloat(request.days) || 1;
         if (usedHrs + requestedHrs > activePerm.maxHours) {
-          return false;
+          return { success: false, error: `Exceeds max allowed permission hours (${activePerm.maxHours} hrs per ${period}).` };
         }
       } else {
         const leaveTypes: Array<{ name: string; days?: number; permissionHours?: number; permissionPeriod?: string }> =
@@ -1306,13 +1306,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             const usedHrs = periodLeaves.reduce((s, l) => s + (parseFloat(l.days) || 1), 0);
             const requestedHrs = parseFloat(request.days) || 1;
             if (usedHrs + requestedHrs > matchedType.permissionHours) {
-              return false; // Caller (LeavesScreen) already shows alert via handleSubmit guard
+              return { success: false, error: `Exceeds max allowed permission hours (${matchedType.permissionHours} hrs per ${period}).` };
             }
           } else if (matchedType.days) {
             const usedDays = myLeaves.reduce((s, l) => s + (parseFloat(l.days) || 1), 0);
             const requestedDays = parseFloat(request.days) || 1;
             if (usedDays + requestedDays > matchedType.days) {
-              return false;
+              return { success: false, error: `Exceeds max allowed ${matchedType.name} days (${matchedType.days} days).` };
             }
           }
         }
@@ -1385,8 +1385,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     setLeaves((prev) => [newLeave, ...prev]);
-    await mutateTable('leaves', newLeave);
-    return true;
+
+    try {
+      const mutateRes = await mutateTable('leaves', newLeave);
+      if (mutateRes && !mutateRes.success) {
+        // Rollback optimistic update
+        setLeaves((prev) => prev.filter((l) => l.id !== newLeave.id));
+        return {
+          success: false,
+          error: mutateRes.error || 'Leave application rejected.',
+          code: mutateRes.code,
+        };
+      }
+      return { success: true };
+    } catch (err: any) {
+      setLeaves((prev) => prev.filter((l) => l.id !== newLeave.id));
+      return {
+        success: false,
+        error: err?.message || 'Failed to submit leave application.',
+      };
+    }
   };
 
   const applyGrievance = async (ticket: {

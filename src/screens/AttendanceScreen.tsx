@@ -1114,7 +1114,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     if (!applyModalType) return;
     setApplyLoading(true);
     try {
-      const ok = await applyLeave({
+      const res = await applyLeave({
         type: applyModalType === 'leave' ? applyForm.category : 'Permission',
         startDate: applyModalType === 'permission' ? applyForm.permDate : applyForm.startDate,
         endDate: applyModalType === 'permission' ? applyForm.permDate : applyForm.endDate,
@@ -1122,15 +1122,15 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
         reason: applyForm.reason || 'Requested from Attendance Calendar',
         status: 'Pending',
       });
-      if (ok) {
+      if (res.success) {
         Alert.alert('Submitted', 'Request submitted for approval.');
         setApplyModalType(null);
         refreshData();
       } else {
-        Alert.alert('Failed', 'Submission failed.');
+        Alert.alert('Application Rejected', res.error || 'Submission failed.');
       }
     } catch (err: any) {
-      Alert.alert('Error', err?.message);
+      Alert.alert('Error', err?.message || 'Submission error');
     } finally {
       setApplyLoading(false);
     }

@@ -676,6 +676,78 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
 
+  const toISODate = (d: Date): string => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const parseDateStrToISO = (val: any): string | null => {
+    if (!val) return null;
+    if (val instanceof Date) return toISODate(val);
+    const str = String(val).trim();
+    const isoMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (isoMatch) {
+      return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+    }
+    const monthMap: Record<string, string> = {
+      jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+      jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+      january: '01', february: '02', march: '03', april: '04', june: '06',
+      july: '07', august: '08', september: '09', october: '10', november: '11', december: '12'
+    };
+    const mdyMatch = str.match(/^([a-zA-Z]+)\s+(\d{1,2}),?\s*(\d{4})/);
+    if (mdyMatch) {
+      const mNum = monthMap[mdyMatch[1].toLowerCase()];
+      if (mNum) return `${mdyMatch[3]}-${mNum}-${mdyMatch[2].padStart(2, '0')}`;
+    }
+    const dmyMatch = str.match(/^(\d{1,2})\s+([a-zA-Z]+),?\s*(\d{4})/);
+    if (dmyMatch) {
+      const mNum = monthMap[dmyMatch[2].toLowerCase()];
+      if (mNum) return `${dmyMatch[3]}-${mNum}-${dmyMatch[1].padStart(2, '0')}`;
+    }
+    const parsed = new Date(str);
+    if (!isNaN(parsed.getTime())) {
+      return toISODate(parsed);
+    }
+    return null;
+  };
+
+  const getDatesForRecord = (record: any): string[] => {
+    const dates: string[] = [];
+    const rawStart = record.startDate || record.date || '';
+    const rawEnd = record.endDate || record.startDate || record.date || '';
+
+    let startPart = rawStart;
+    let endPart = rawEnd;
+    if (typeof rawStart === 'string' && rawStart.includes(' - ')) {
+      const parts = rawStart.split(' - ');
+      startPart = parts[0].trim();
+      endPart = parts[1].trim();
+    }
+
+    const sISO = parseDateStrToISO(startPart);
+    const eISO = parseDateStrToISO(endPart) || sISO;
+
+    if (!sISO) return dates;
+    if (!eISO || sISO === eISO) {
+      dates.push(sISO);
+      return dates;
+    }
+
+    const sArr = sISO.split('-').map(Number);
+    const eArr = eISO.split('-').map(Number);
+    const cur = new Date(sArr[0], sArr[1] - 1, sArr[2], 12, 0, 0);
+    const end = new Date(eArr[0], eArr[1] - 1, eArr[2], 12, 0, 0);
+
+    while (cur <= end) {
+      dates.push(toISODate(cur));
+      cur.setDate(cur.getDate() + 1);
+    }
+    return dates;
+  };
+
   // Time Formatting Helpers
   const formatTimeStr = (t: TimeState): string => {
     const hh = String(t.hour).padStart(2, '0');
@@ -827,6 +899,93 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       return;
     }
 
+    // Determine target dates for duplicate/conflict detection
+    const requestedDates: string[] = [];
+    if (requestType === 'leave') {
+      const numDays = parseFloat(daysInput) || calculatedDaysCount || 1;
+      if (leaveDurationType === 'range' && numDays > 1 && endDate >= startDate) {
+        const cur = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate(), 12, 0, 0);
+        const end = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), 12, 0, 0);
+        while (cur <= end) {
+          requestedDates.push(toISODate(cur));
+          cur.setDate(cur.getDate() + 1);
+        }
+      } else {
+        requestedDates.push(toISODate(startDate));
+      }
+    } else {
+      requestedDates.push(toISODate(permissionDate));
+    }
+
+    // Check for existing overlapping leaves/permissions for current employee
+    const currentEmpId = currentUser?.id || 'demo-emp-1';
+    const activeUserLeaves = leaves.filter((l) => {
+      const isMyRecord =
+        l.employeeId === currentEmpId ||
+        (currentUser?.empCode && l.employeeId === currentUser.empCode) ||
+        (currentUser?.name && l.employeeName?.trim().toLowerCase() === currentUser.name.trim().toLowerCase());
+      if (!isMyRecord) return false;
+      const st = String(l.status || '').trim().toLowerCase();
+      return st !== 'rejected' && st !== 'cancelled' && st !== 'superseded';
+    });
+
+    for (const dStr of requestedDates) {
+      const conflictsOnDate = activeUserLeaves.filter((l) => getDatesForRecord(l).includes(dStr));
+      const approvedLeaves = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return !isPerm && String(l.status || '').toLowerCase() === 'approved';
+      });
+      const pendingLeaves = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return !isPerm && String(l.status || '').toLowerCase() === 'pending';
+      });
+      const approvedPerms = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return isPerm && String(l.status || '').toLowerCase() === 'approved';
+      });
+      const pendingPerms = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return isPerm && String(l.status || '').toLowerCase() === 'pending';
+      });
+
+      if (requestType === 'leave') {
+        if (approvedLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'You already have an approved leave on this date.');
+          return;
+        }
+        if (pendingLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'You already have a pending leave application on this date awaiting approval.');
+          return;
+        }
+        if (pendingPerms.length > 0) {
+          Alert.alert('Application Rejected', 'Permission request is currently pending for this date. Please cancel or resolve permission request.');
+          return;
+        }
+        if (approvedPerms.length > 0 && leaveDurationType === 'half') {
+          Alert.alert('Application Rejected', 'Permission is already approved for this date.');
+          return;
+        }
+      } else {
+        // requestType === 'permission'
+        if (approvedLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'Leave is already approved for this date. Permission cannot be applied.');
+          return;
+        }
+        if (pendingLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'You already have a pending leave application on this date awaiting approval.');
+          return;
+        }
+        if (approvedPerms.length > 0) {
+          Alert.alert('Application Rejected', 'Permission is already approved for this date.');
+          return;
+        }
+        if (pendingPerms.length > 0) {
+          Alert.alert('Application Rejected', 'Permission request is already pending for this date.');
+          return;
+        }
+      }
+    }
+
     let typeStr = '';
     let datesStr = '';
     let daysStr = '';
@@ -860,7 +1019,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       daysStr = `${permissionSlotDuration} Hr`;
     }
 
-    await applyLeave({
+    const res = await applyLeave({
       type: typeStr,
       startDate: datesStr,
       endDate: datesStr,
@@ -868,6 +1027,14 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       reason: reason.trim(),
       status: 'Pending',
     });
+
+    if (!res?.success) {
+      Alert.alert(
+        'Application Rejected',
+        res?.error || 'Failed to submit application due to a conflicting request.'
+      );
+      return;
+    }
 
     setReason('');
     Alert.alert(
