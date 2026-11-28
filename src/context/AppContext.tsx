@@ -920,27 +920,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return false;
   };
 
+  // Helper to parse time strings (12h AM/PM or 24h) to minutes from midnight
+  const parseTimeStrToMinutes = (s?: string): number => {
+    if (!s) return -1;
+    let cleaned = s.trim().replace(/[\u202F\u00A0]/g, ' ').toLowerCase();
+    if (cleaned.includes('t')) {
+      const part = cleaned.split('t')[1];
+      if (part) cleaned = part.split('.')[0].replace('z', '').trim();
+    }
+    const match = cleaned.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i);
+    if (!match) return -1;
+    let h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    const meridiem = match[3]?.toLowerCase();
+    if (meridiem === 'pm' && h < 12) h += 12;
+    if (meridiem === 'am' && h === 12) h = 0;
+    return h * 60 + m;
+  };
+
   // Helper to compute hours worked
   const calculateHoursWorked = (inTimeStr?: string, outTimeStr?: string): number => {
     if (!inTimeStr || !outTimeStr) return 0;
     try {
-      const parseTime = (s: string) => {
-        let cleaned = s.trim().replace(/[\u202F\u00A0]/g, ' ').toLowerCase();
-        if (cleaned.includes('t')) {
-          const part = cleaned.split('t')[1];
-          if (part) cleaned = part.split('.')[0].replace('z', '').trim();
-        }
-        const match = cleaned.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i);
-        if (!match) return -1;
-        let h = parseInt(match[1], 10);
-        const m = parseInt(match[2], 10);
-        const meridiem = match[3]?.toLowerCase();
-        if (meridiem === 'pm' && h < 12) h += 12;
-        if (meridiem === 'am' && h === 12) h = 0;
-        return h * 60 + m;
-      };
-      let inMins = parseTime(inTimeStr);
-      let outMins = parseTime(outTimeStr);
+      let inMins = parseTimeStrToMinutes(inTimeStr);
+      let outMins = parseTimeStrToMinutes(outTimeStr);
       if (inMins < 0 || outMins < 0) return 0;
       // If outMins is before inMins on a morning punch, adjust by 12 hours
       if (inMins < 720 && outMins < inMins && (outMins + 720) < 1440) {
@@ -1044,16 +1047,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const halfDayLoginTimeStr = resolvedShift.halfDayLoginTime;
     const shiftEndStr = resolvedShift.end;
 
-    const [startH, startM] = shiftStartStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const shiftStartMins = startH * 60 + startM;
+    const parsedStart = parseTimeStrToMinutes(shiftStartStr);
+    const shiftStartMins = parsedStart >= 0 ? parsedStart : 540;
     const morningGraceMins = resolvedShift.isFlexibleGrace ? 9999 : (parseInt(graceSetting, 10) || 15);
     const morningCutoffMins = shiftStartMins + morningGraceMins;
 
-    const [halfH, halfM] = halfDayLoginTimeStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const halfDayMins = halfH * 60 + halfM;
+    const parsedHalfDay = parseTimeStrToMinutes(halfDayLoginTimeStr);
+    const halfDayMins = parsedHalfDay >= 0 ? parsedHalfDay : 720;
 
-    const [endH, endM] = shiftEndStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const shiftEndMins = endH * 60 + endM;
+    const parsedEnd = parseTimeStrToMinutes(shiftEndStr);
+    const shiftEndMins = parsedEnd >= 0 ? parsedEnd : 1080;
 
     const currentMins = d.getHours() * 60 + d.getMinutes();
 

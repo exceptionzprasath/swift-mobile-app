@@ -276,15 +276,32 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     const now = new Date();
     const currentMins = now.getHours() * 60 + now.getMinutes();
 
-    const [startH, startM] = shiftStartStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const shiftStartMins = startH * 60 + startM;
+    const parseTimeStrToMinutes = (s?: string): number => {
+      if (!s) return -1;
+      let cleaned = s.trim().replace(/[\u202F\u00A0]/g, ' ').toLowerCase();
+      if (cleaned.includes('t')) {
+        const part = cleaned.split('t')[1];
+        if (part) cleaned = part.split('.')[0].replace('z', '').trim();
+      }
+      const match = cleaned.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i);
+      if (!match) return -1;
+      let h = parseInt(match[1], 10);
+      const m = parseInt(match[2], 10);
+      const meridiem = match[3]?.toLowerCase();
+      if (meridiem === 'pm' && h < 12) h += 12;
+      if (meridiem === 'am' && h === 12) h = 0;
+      return h * 60 + m;
+    };
+
+    const parsedStart = parseTimeStrToMinutes(shiftStartStr);
+    const shiftStartMins = parsedStart >= 0 ? parsedStart : 540;
 
     const isMorningFlexible = graceTimeSetting === 'always';
     const morningGraceMins = parseInt(graceTimeSetting, 10) || 15;
     const morningCutoffMins = shiftStartMins + morningGraceMins;
 
-    const [halfH, halfM] = halfDayLoginTimeStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const halfDayMins = halfH * 60 + halfM;
+    const parsedHalf = parseTimeStrToMinutes(halfDayLoginTimeStr);
+    const halfDayMins = parsedHalf >= 0 ? parsedHalf : 720;
 
     const isAfternoonFlexible = afternoonGraceSetting === 'always';
     const afternoonGraceMins = parseInt(afternoonGraceSetting, 10) || 15;
