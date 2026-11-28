@@ -15,6 +15,7 @@ import {
 import { ThemeColors } from '../theme/colors';
 import { Icon } from '../components/Icon';
 import Svg, { Circle, G } from 'react-native-svg';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAppContext, LeaveRequest } from '../context/AppContext';
 
 interface LeavesScreenProps {
@@ -196,6 +197,11 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
   const [daysInput, setDaysInput] = useState<string>('1');
   const [leaveDurationType, setLeaveDurationType] = useState<'single' | 'half' | 'range'>('single');
   const [halfDaySession, setHalfDaySession] = useState<'Morning (1st Half)' | 'Afternoon (2nd Half)'>('Morning (1st Half)');
+
+  // Visible Donut Leaves Customization State (Min 2, Max 4)
+  const [visibleDonutIds, setVisibleDonutIds] = useState<string[]>(['cl', 'sl', 'el', 'perm']);
+  const [customizeModalVisible, setCustomizeModalVisible] = useState(false);
+  const [tempSelectedIds, setTempSelectedIds] = useState<string[]>(['cl', 'sl', 'el', 'perm']);
 
   // Leave Date Selection
   const [startDate, setStartDate] = useState<Date>(new Date());
@@ -574,6 +580,80 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     return Math.round((casualBal + sickBal + earnedBal + customDays) * 10) / 10;
   }, [casualBal, sickBal, earnedBal, customConfiguredLeaves]);
 
+  // User storage key for customizable donut leaves
+  const DONUT_STORAGE_KEY = `@swift_donut_leaves_${currentUser?.id || 'default'}`;
+
+  // Load persisted donut visibility preferences
+  useEffect(() => {
+    (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(DONUT_STORAGE_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed) && parsed.length >= 2 && parsed.length <= 4) {
+            const existingIds = leaveCards.map((c) => c.id);
+            const valid = parsed.filter((id) => existingIds.includes(id));
+            if (valid.length >= 2) {
+              setVisibleDonutIds(valid);
+              return;
+            }
+          }
+        }
+      } catch (_e) {}
+      // Default fallback: first 4 cards
+      setVisibleDonutIds(leaveCards.slice(0, 4).map((c) => c.id));
+    })();
+  }, [currentUser?.id, leaveCards.length]);
+
+  // Filter cards to only user-selected visible leaves (min 2, max 4)
+  const displayedDonutCards = useMemo(() => {
+    const filtered = leaveCards.filter((c) => visibleDonutIds.includes(c.id));
+    if (filtered.length >= 2) {
+      return filtered.slice(0, 4);
+    }
+    return leaveCards.slice(0, 4);
+  }, [leaveCards, visibleDonutIds]);
+
+  // Toggle selection for modal checkboxes
+  const toggleCardSelection = (id: string) => {
+    if (tempSelectedIds.includes(id)) {
+      if (tempSelectedIds.length <= 2) {
+        Alert.alert(
+          'Minimum 2 Leaves Required',
+          'You must keep at least 2 leave types visible on your dashboard.'
+        );
+        return;
+      }
+      setTempSelectedIds((prev) => prev.filter((item) => item !== id));
+    } else {
+      if (tempSelectedIds.length >= 4) {
+        Alert.alert(
+          'Maximum 4 Leaves Reached',
+          'You can select up to 4 leave cards to display on your dashboard. Please uncheck another leave first.'
+        );
+        return;
+      }
+      setTempSelectedIds((prev) => [...prev, id]);
+    }
+  };
+
+  const handleSaveCustomizeDonuts = async () => {
+    if (tempSelectedIds.length < 2 || tempSelectedIds.length > 4) {
+      Alert.alert('Selection Error', 'Please select between 2 and 4 leaves to display.');
+      return;
+    }
+    setVisibleDonutIds(tempSelectedIds);
+    setCustomizeModalVisible(false);
+    try {
+      await AsyncStorage.setItem(DONUT_STORAGE_KEY, JSON.stringify(tempSelectedIds));
+    } catch (_e) {}
+  };
+
+  const handleResetCustomizeDonuts = () => {
+    const defaultIds = leaveCards.slice(0, 4).map((c) => c.id);
+    setTempSelectedIds(defaultIds);
+  };
+
   const selectedLeaveOption = useMemo(() => {
     return (
       allLeaveOptions.find((o) => o.key === leaveCategory) ||
@@ -809,12 +889,32 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       {/* 1. TOP CARD: Vertical Leave & Permission Balance Bar Chart (Matching Prototype) */}
       <View style={[styles.barChartCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
         <View style={styles.chartHeader}>
-          <View style={{ flex: 1 }}>
+          <View style={{ flex: 1, paddingRight: 6 }}>
             <Text style={[styles.chartHeaderTitle, { color: theme.textPrimary }]}>Leave &amp; Permission Balance</Text>
             <Text style={[styles.chartHeaderSubtitle, { color: theme.textMuted }]}>Yearly Allocation &amp; Available Units</Text>
           </View>
-          <View style={[styles.chartBadge, { backgroundColor: theme.isDark ? 'rgba(56, 189, 248, 0.15)' : '#e0f2fe', borderColor: theme.primary }]}>
-            <Text style={[styles.chartBadgeText, { color: theme.primary }]}>2026 Quota</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <TouchableOpacity
+              onPress={() => {
+                setTempSelectedIds([...visibleDonutIds]);
+                setCustomizeModalVisible(true);
+              }}
+              style={[
+                styles.customizeBtn,
+                {
+                  backgroundColor: theme.isDark ? 'rgba(255, 255, 255, 0.08)' : '#f1f5f9',
+                  borderColor: theme.cardBorder,
+                },
+              ]}
+              activeOpacity={0.7}
+            >
+              <Icon name="edit" size={12} color={theme.primary} />
+              <Text style={[styles.customizeBtnText, { color: theme.primary }]}>Edit</Text>
+            </TouchableOpacity>
+
+            <View style={[styles.chartBadge, { backgroundColor: theme.isDark ? 'rgba(56, 189, 248, 0.15)' : '#e0f2fe', borderColor: theme.primary }]}>
+              <Text style={[styles.chartBadgeText, { color: theme.primary }]}>2026 Quota</Text>
+            </View>
           </View>
         </View>
 
@@ -846,9 +946,9 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
           </View>
         </View>
 
-        {/* Dynamic Interactive Grid of Animated Donut Graphs */}
+        {/* Dynamic Interactive Grid of Animated Donut Graphs (User-Configured 2-4 Cards) */}
         <View style={styles.donutGrid2x2}>
-          {leaveCards.map((item) => {
+          {displayedDonutCards.map((item) => {
             const isSelected = item.isPermission
               ? requestType === 'permission'
               : requestType === 'leave' && leaveCategory === item.leaveKey;
@@ -1633,6 +1733,152 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         </TouchableOpacity>
       </Modal>
 
+      {/* CUSTOMIZE LEAVE CARDS MODAL (MIN 2, MAX 4) */}
+      <Modal
+        visible={customizeModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCustomizeModalVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setCustomizeModalVisible(false)}
+        >
+          <View
+            style={[
+              styles.dropdownModalContent,
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={styles.dropdownModalHeader}>
+              <View style={{ flex: 1, paddingRight: 8 }}>
+                <Text style={[styles.dropdownModalTitle, { color: theme.textPrimary }]}>Customize Donut Cards</Text>
+                <Text style={[styles.dropdownModalSubtitle, { color: theme.textMuted }]}>
+                  Choose which 2 to 4 leaves to display on your dashboard.
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setCustomizeModalVisible(false)}
+                style={[styles.modalCloseCircle, { backgroundColor: theme.inputBg }]}
+              >
+                <Icon name="cross" size={16} color={theme.textMuted} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Selection Counter Bar */}
+            <View
+              style={[
+                styles.customizeCounterBar,
+                {
+                  backgroundColor:
+                    tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                      ? (theme.isDark ? theme.primary + '20' : theme.primary + '14')
+                      : (theme.isDark ? theme.danger + '20' : theme.danger + '14'),
+                  borderColor:
+                    tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                      ? theme.primary
+                      : theme.danger,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.customizeCounterText,
+                  {
+                    color:
+                      tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                        ? theme.primary
+                        : theme.danger,
+                  },
+                ]}
+              >
+                {tempSelectedIds.length} of 4 Selected (Min 2 · Max 4)
+              </Text>
+            </View>
+
+            <ScrollView style={{ maxHeight: 380 }} contentContainerStyle={{ paddingVertical: 6 }}>
+              {leaveCards.map((card) => {
+                const isChecked = tempSelectedIds.includes(card.id);
+                const isLimitReached = !isChecked && tempSelectedIds.length >= 4;
+
+                return (
+                  <TouchableOpacity
+                    key={card.id}
+                    style={[
+                      styles.dropdownOptionItem,
+                      { borderColor: theme.cardBorder },
+                      isChecked && { backgroundColor: theme.isDark ? 'rgba(255,255,255,0.04)' : '#f8fafc' },
+                      isLimitReached && { opacity: 0.5 },
+                    ]}
+                    onPress={() => toggleCardSelection(card.id)}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.donutCodeBadge, { backgroundColor: card.color + '22' }]}>
+                      <Text style={[styles.donutCodeText, { color: card.color }]}>{card.code}</Text>
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Text
+                        style={[
+                          styles.dropdownOptionTitle,
+                          { color: theme.textPrimary, fontWeight: isChecked ? '800' : '600' },
+                        ]}
+                      >
+                        {card.fullName}
+                      </Text>
+                      <Text style={[styles.dropdownOptionSubtitle, { color: theme.textMuted }]}>
+                        {card.available} / {card.total} {card.isPermission ? 'Hours' : 'Days'} Available · {card.subText}
+                      </Text>
+                    </View>
+
+                    {/* Custom Checkbox */}
+                    <View
+                      style={[
+                        styles.checkboxSquare,
+                        { borderColor: isChecked ? card.color : theme.cardBorder },
+                        isChecked && { backgroundColor: card.color },
+                      ]}
+                    >
+                      {isChecked && <Icon name="check" size={13} color="#ffffff" />}
+                    </View>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            {/* Modal Footer Actions */}
+            <View style={styles.customizeModalFooter}>
+              <TouchableOpacity
+                onPress={handleResetCustomizeDonuts}
+                style={[styles.customizeResetBtn, { borderColor: theme.cardBorder }]}
+                activeOpacity={0.7}
+              >
+                <Text style={[styles.customizeResetBtnText, { color: theme.textMuted }]}>Reset Default</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={handleSaveCustomizeDonuts}
+                disabled={tempSelectedIds.length < 2 || tempSelectedIds.length > 4}
+                style={[
+                  styles.customizeSaveBtn,
+                  {
+                    backgroundColor:
+                      tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                        ? theme.primary
+                        : theme.inputBg,
+                    opacity: tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4 ? 1 : 0.6,
+                  },
+                ]}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.customizeSaveBtnText}>Save & Apply</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
       {/* 1. INTERACTIVE CALENDAR MODAL */}
       <Modal visible={calendarVisible} transparent animationType="fade">
         <View style={styles.modalBackdrop}>
@@ -2122,6 +2368,20 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.2,
   },
+  customizeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  customizeBtnText: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.1,
+  },
   // Donut Grid & Interactive Card Styles (Clean, Adaptive & Modern)
   chartSummaryBar: {
     flexDirection: 'row',
@@ -2420,6 +2680,61 @@ const styles = StyleSheet.create({
     borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  customizeCounterBar: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeCounterText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    letterSpacing: 0.1,
+  },
+  checkboxSquare: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeModalFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(150, 150, 150, 0.15)',
+    marginTop: 6,
+  },
+  customizeResetBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeResetBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  customizeSaveBtn: {
+    flex: 1.5,
+    paddingVertical: 12,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeSaveBtnText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#ffffff',
   },
   gridSectionLabel: {
     fontSize: 12,
