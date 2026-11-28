@@ -229,15 +229,35 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       };
     }
 
+    const isRestDayAttendanceAllowed = Boolean(
+      currentUser?.allowRestDayWorkAttendance ||
+      currentUser?.attendanceProfile?.allowRestDayWorkAttendance
+    );
+
     if (isRosterWeeklyOff) {
-      return {
-        isAllowed: false,
-        reason: 'roster_weekoff_restricted',
-        message: 'Today is assigned as Weekly Off in the Swift Roster. Attendance punch-in is restricted as per policy.',
-        isAfternoonSession: false,
-        unlocksAt: undefined,
-        isWeeklyOff: true,
-      };
+      if (!isRestDayAttendanceAllowed) {
+        return {
+          isAllowed: false,
+          reason: 'roster_weekoff_restricted',
+          message: 'Today is assigned as Weekly Off in the Swift Roster. Attendance punch-in is restricted as per policy.',
+          isAfternoonSession: false,
+          unlocksAt: undefined,
+          isWeeklyOff: true,
+          isRestDayWorkAllowed: false,
+        };
+      } else {
+        return {
+          isAllowed: true,
+          reason: 'rest_day_work_allowed',
+          message: 'Weekly Off Active — Rest Day Attendance is enabled by administrator.',
+          isAfternoonSession: false,
+          isLate: false,
+          lateMins: 0,
+          unlocksAt: undefined,
+          isWeeklyOff: false,
+          isRestDayWorkAllowed: true,
+        };
+      }
     }
 
     if (resolvedShift.isFlexibleGrace) {
@@ -1260,6 +1280,44 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 </View>
               )}
 
+              {/* Rest Day Work Enabled Banner */}
+              {punctualityStatus.isRestDayWorkAllowed && !isClockedIn && (
+                <View
+                  style={{
+                    backgroundColor: theme.isDark ? 'rgba(16, 185, 129, 0.15)' : '#ecfdf5',
+                    borderColor: '#10b981',
+                    borderWidth: 1,
+                    borderRadius: 14,
+                    padding: 14,
+                    marginBottom: 14,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 12,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      backgroundColor: theme.isDark ? 'rgba(16, 185, 129, 0.25)' : '#d1fae5',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon name="check" size={20} color="#059669" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: theme.isDark ? '#34d399' : '#065f46' }}>
+                      Weekly Off • Rest Day Work Enabled
+                    </Text>
+                    <Text style={{ fontSize: 11, color: theme.isDark ? '#6ee7b7' : '#047857', marginTop: 2, lineHeight: 16 }}>
+                      Today is your scheduled Weekly Off. Your administrator has authorized you to mark attendance for Rest Day Work.
+                    </Text>
+                  </View>
+                </View>
+              )}
+
               {/* Late Arrival Alert Banner */}
               {punctualityStatus.isLate && !isClockedIn && (
                 <View
@@ -1359,6 +1417,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                   <Text style={[styles.scannerStatusText, { color: theme.textMuted }]}>
                     {isClockedIn
                       ? '🟢 Shift active. Punch out.'
+                      : punctualityStatus.isRestDayWorkAllowed
+                      ? '🟢 Weekly Off • Rest Day Attendance Enabled. Biometric punch active.'
                       : punctualityStatus.isWeeklyOff
                       ? '🏖️ Swift Roster: Today is Weekly Off (Check-in restricted).'
                       : punctualityStatus.isLate
@@ -1404,6 +1464,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                     ? 'Check-In Restricted (Weekly Off)'
                     : isClockedIn
                     ? 'Verify Face to Punch Out'
+                    : punctualityStatus.isRestDayWorkAllowed
+                    ? 'Verify Face to Punch In (Rest Day Work)'
                     : punctualityStatus.isLate
                     ? `Verify Face to Punch In (Late • ${punctualityStatus.lateMins}m)`
                     : punctualityStatus.isAfternoonSession
@@ -1435,6 +1497,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                     <Text style={[styles.actionBtnText, { color: theme.primary }]}>
                       {isClockedIn
                         ? 'Verify via Office Wi-Fi to Punch Out'
+                        : punctualityStatus.isRestDayWorkAllowed
+                        ? 'Verify via Office Wi-Fi to Punch In (Rest Day Work)'
                         : 'Verify via Office Wi-Fi to Punch In'}
                     </Text>
                   </>
