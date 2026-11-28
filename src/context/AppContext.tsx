@@ -83,6 +83,8 @@ export interface Employee {
   afternoonGraceTime?: "always" | "10" | "15" | "20" | "25" | "30";
   allowHalfDayLogin?: boolean;
   halfDayLoginTime?: string;
+  allowRestDayWorkAttendance?: boolean;
+  attendanceProfile?: any;
   weeklyOff?: string;
   // Personal Details
   gender?: "male" | "female" | "other";
@@ -976,15 +978,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       (r) => (r.employeeId === empId || r.empCode === currentUser?.empCode) && (r.date === localToday || r.date === todayStr)
     );
 
+    // 1. Check if today is a designated Weekly Off or Holiday
     const isRosterWeeklyOff =
       todayRoster?.shiftId === 'off' ||
       todayRoster?.shiftName === 'Weekly Off' ||
       todayRoster?.shiftName?.toLowerCase().includes('off');
 
-    if (isRosterWeeklyOff) {
+    // 2. Check calendar holiday
+    const matchedHoliday = (holidays || []).find(
+      (h) => (h.date === localToday || h.date === todayStr) && h.status !== 'inactive'
+    );
+    const isHoliday = Boolean(matchedHoliday);
+
+    // 3. Check regular weekly off (Sunday / Saturday / Profile weekly off)
+    const dayOfWeek = d.getDay(); // 0 is Sunday, 6 is Saturday
+    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const currentDayName = dayNames[dayOfWeek];
+
+    const weeklyOffList = Array.isArray(currentUser?.attendanceProfile?.weeklyOff)
+      ? currentUser.attendanceProfile.weeklyOff
+      : typeof currentUser?.weeklyOff === 'string'
+      ? currentUser.weeklyOff.split(',').map((s: string) => s.trim())
+      : ['Sunday'];
+
+    const isProfileWeeklyOff = weeklyOffList.some(
+      (w: string) => w.toLowerCase() === currentDayName.toLowerCase()
+    );
+
+    const isShiftSunOff = dayOfWeek === 0;
+    const isWeeklyOff = isRosterWeeklyOff || isProfileWeeklyOff || isShiftSunOff;
+    const isRestDay = isWeeklyOff || isHoliday;
+
+    // 4. Verify employee authorization for Rest Day Work Attendance
+    const isRestDayAttendanceAllowed = Boolean(
+      currentUser?.allowRestDayWorkAttendance ||
+      currentUser?.attendanceProfile?.allowRestDayWorkAttendance
+    );
+
+    if (isRestDay && !isRestDayAttendanceAllowed) {
       return {
         success: false,
-        reason: 'Attendance Restricted: Today is designated as Weekly Off in the Swift Roster.',
+        reason: isHoliday
+          ? `Attendance Restricted: Today is a company Holiday (${matchedHoliday?.name || 'Public Holiday'}). Rest-day attendance is not enabled for your account by your administrator.`
+          : `Attendance Restricted: Today is a scheduled Weekly Off (${currentDayName}). Rest-day attendance is not enabled for your account by your administrator.`,
       };
     }
 
@@ -1069,6 +1105,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       photoDataUrl: photoToSave || undefined,
       checkInPhoto: photoToSave || undefined,
       similarity: faceResult?.similarity || 99.4,
+      isRestDayWork: isRestDay,
+      restDayWorkStatus: isRestDay ? 'pending' : undefined,
     };
 
     setAttendance((prev) => {
