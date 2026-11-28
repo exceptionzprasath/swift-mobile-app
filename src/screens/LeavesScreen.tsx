@@ -30,6 +30,8 @@ const WEEK_DAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 
+const CUSTOM_LEAVE_COLORS = ['#8b5cf6', '#ec4899', '#06b6d4', '#f59e0b', '#10b981', '#6366f1'];
+
 interface DonutChartItemProps {
   id: string;
   code: string;
@@ -39,20 +41,25 @@ interface DonutChartItemProps {
   total: number;
   color: string;
   theme: ThemeColors;
+  isSelected?: boolean;
+  onPress?: () => void;
 }
 
 const DonutChartItem: React.FC<DonutChartItemProps> = React.memo(({
+  code,
   fullName,
   subText,
   available,
   total,
   color,
   theme,
+  isSelected,
+  onPress,
 }) => {
   const animValue = useRef(new Animated.Value(0)).current;
   const [displayed, setDisplayed] = useState(0);
 
-  const radius = 42;
+  const radius = 38;
   const circumference = 2 * Math.PI * radius;
   const targetFraction = Math.min(1, Math.max(0.04, available / (total || 1)));
 
@@ -98,31 +105,58 @@ const DonutChartItem: React.FC<DonutChartItemProps> = React.memo(({
   });
 
   return (
-    <View style={styles.donutCard}>
+    <TouchableOpacity
+      activeOpacity={0.75}
+      onPress={onPress}
+      style={[
+        styles.donutCard,
+        {
+          backgroundColor: isSelected
+            ? (theme.isDark ? color + '18' : color + '0F')
+            : (theme.isDark ? 'rgba(255, 255, 255, 0.03)' : '#f8fafc'),
+          borderColor: isSelected ? color : theme.cardBorder,
+          borderWidth: isSelected ? 1.5 : 1,
+        },
+      ]}
+    >
+      {/* Top Header Row with Code Pill & Active Badge */}
+      <View style={styles.donutCardHeader}>
+        <View style={[styles.donutCodeBadge, { backgroundColor: color + '22' }]}>
+          <Text style={[styles.donutCodeText, { color }]}>{code}</Text>
+        </View>
+        {isSelected ? (
+          <View style={[styles.donutSelectedPill, { backgroundColor: color }]}>
+            <Text style={styles.donutSelectedText}>Active</Text>
+          </View>
+        ) : (
+          <Text style={[styles.donutTapHint, { color: theme.textMuted }]}>Tap</Text>
+        )}
+      </View>
+
       {/* Bold Donut SVG Ring with Centered Count */}
       <View style={styles.donutRingWrapper}>
-        <Svg width={96} height={96} viewBox="0 0 96 96">
+        <Svg width={88} height={88} viewBox="0 0 88 88">
           {/* Background Track Circle */}
           <Circle
-            cx={48}
-            cy={48}
+            cx={44}
+            cy={44}
             r={radius}
             stroke={theme.isDark ? 'rgba(255, 255, 255, 0.08)' : '#e2e8f0'}
-            strokeWidth={9.5}
+            strokeWidth={8}
             fill="none"
           />
           {/* Active Bold Animated Progress Circle */}
           <AnimatedCircle
-            cx={48}
-            cy={48}
+            cx={44}
+            cy={44}
             r={radius}
             stroke={color}
-            strokeWidth={9.5}
+            strokeWidth={8}
             fill="none"
             strokeDasharray={circumference}
             strokeDashoffset={strokeDashoffset}
             strokeLinecap="round"
-            transform="rotate(-90 48 48)"
+            transform="rotate(-90 44 44)"
           />
         </Svg>
 
@@ -143,7 +177,7 @@ const DonutChartItem: React.FC<DonutChartItemProps> = React.memo(({
           {subText}
         </Text>
       </View>
-    </View>
+    </TouchableOpacity>
   );
 });
 
@@ -266,15 +300,49 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     .filter((l) => l.type.toLowerCase().includes('lop') || l.type.toLowerCase().includes('loss'))
     .reduce((sum, l) => sum + (parseFloat(l.days) || 1), 0);
 
-  // Custom company-configured leaves (excluding built-in CL, SL, EL)
+  // Custom company-configured leaves (from companyConfig.leaveTypes AND companyConfig.leavePolicies)
   const customConfiguredLeaves = useMemo(() => {
-    const raw: any[] = (companyConfig as any)?.leaveTypes || [];
-    return raw.filter(
+    const standard = ['cl', 'sl', 'el', 'CL', 'SL', 'EL'];
+    const types: any[] = ((companyConfig as any)?.leaveTypes || []).filter(
       (lt: any) =>
         lt.isCustom ||
-        (!['cl', 'sl', 'el'].includes(String(lt.id || '').toLowerCase()) &&
-          !['CL', 'SL', 'EL'].includes(String(lt.code || '').toUpperCase()))
+        (!standard.includes(String(lt.id || '').toLowerCase()) &&
+          !standard.includes(String(lt.code || '').toUpperCase()))
     );
+
+    const policies = (companyConfig as any)?.leavePolicies || {};
+    const policyKeys = Object.keys(policies).filter(
+      (k) => !['CL', 'SL', 'EL'].includes(k.toUpperCase())
+    );
+
+    const list: Array<{ id: string; name: string; code: string; days?: number; isCustom: boolean }> = [];
+
+    types.forEach((lt) => {
+      const code = String(lt.code || lt.id).toUpperCase();
+      const policy = policies[code];
+      list.push({
+        id: String(lt.id),
+        name: String(lt.name || code),
+        code,
+        days: lt.days || policy?.cycleQuota || 10,
+        isCustom: true,
+      });
+    });
+
+    policyKeys.forEach((pk) => {
+      const code = pk.toUpperCase();
+      if (!list.some((l) => l.code === code)) {
+        list.push({
+          id: `custom_${code.toLowerCase()}`,
+          name: `${code} Policy`,
+          code,
+          days: policies[pk]?.cycleQuota || 10,
+          isCustom: true,
+        });
+      }
+    });
+
+    return list;
   }, [companyConfig]);
 
   // Check for admin-configured personalized leave balances on employee record
@@ -401,16 +469,17 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       },
     ];
 
-    customConfiguredLeaves.forEach((lt: any) => {
+    customConfiguredLeaves.forEach((lt: any, idx: number) => {
       const code = String(lt.code || lt.id || 'C').toUpperCase();
       const bal = getCustomLeaveBalance(lt.name);
+      const color = CUSTOM_LEAVE_COLORS[idx % CUSTOM_LEAVE_COLORS.length];
       list.push({
         key: lt.name,
         name: lt.name,
         code,
         balance: bal.balance,
         total: bal.total,
-        color: '#8b5cf6',
+        color,
       });
     });
 
@@ -426,6 +495,84 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
     return list;
   }, [casualBal, sickBal, earnedBal, totalCasual, totalSick, totalEarned, customConfiguredLeaves, theme]);
+
+  const leaveCards = useMemo(() => {
+    const list: Array<{
+      id: string;
+      code: string;
+      fullName: string;
+      subText: string;
+      available: number;
+      total: number;
+      color: string;
+      isPermission?: boolean;
+      leaveKey?: string;
+    }> = [
+      {
+        id: 'cl',
+        code: 'CL',
+        fullName: 'Casual Leave',
+        subText: 'Annual Quota',
+        available: casualBal,
+        total: totalCasual,
+        color: theme.primary,
+        leaveKey: 'Casual',
+      },
+      {
+        id: 'sl',
+        code: 'SL',
+        fullName: 'Sick Leave',
+        subText: 'Medical Leave',
+        available: sickBal,
+        total: totalSick,
+        color: theme.warning,
+        leaveKey: 'Sick',
+      },
+      {
+        id: 'el',
+        code: 'EL',
+        fullName: 'Earned Leave',
+        subText: 'Privilege Quota',
+        available: earnedBal,
+        total: totalEarned,
+        color: theme.success,
+        leaveKey: 'Earned',
+      },
+    ];
+
+    customConfiguredLeaves.forEach((cl, idx) => {
+      const bal = getCustomLeaveBalance(cl.name);
+      const color = CUSTOM_LEAVE_COLORS[idx % CUSTOM_LEAVE_COLORS.length];
+      list.push({
+        id: `custom_${cl.code.toLowerCase()}`,
+        code: cl.code,
+        fullName: cl.name,
+        subText: `${cl.days || 10} Days Quota`,
+        available: bal.balance,
+        total: bal.total,
+        color,
+        leaveKey: cl.name,
+      });
+    });
+
+    list.push({
+      id: 'perm',
+      code: 'PERM',
+      fullName: 'Short Permission',
+      subText: permPeriod === 'year' ? 'Yearly Hours' : 'Monthly Hours',
+      available: permBal,
+      total: totalPermission,
+      color: theme.accent,
+      isPermission: true,
+    });
+
+    return list;
+  }, [casualBal, totalCasual, sickBal, totalSick, earnedBal, totalEarned, permBal, totalPermission, permPeriod, customConfiguredLeaves, theme]);
+
+  const totalPaidDaysAvailable = useMemo(() => {
+    const customDays = customConfiguredLeaves.reduce((sum, cl) => sum + getCustomLeaveBalance(cl.name).balance, 0);
+    return Math.round((casualBal + sickBal + earnedBal + customDays) * 10) / 10;
+  }, [casualBal, sickBal, earnedBal, customConfiguredLeaves]);
 
   const selectedLeaveOption = useMemo(() => {
     return (
@@ -671,58 +818,67 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
           </View>
         </View>
 
-        {/* 2x2 Grid of Animated Donut Graphs */}
+        {/* Quick Summary Metric Row */}
+        <View
+          style={[
+            styles.chartSummaryBar,
+            {
+              backgroundColor: theme.isDark ? 'rgba(255, 255, 255, 0.04)' : '#f1f5f9',
+              borderColor: theme.cardBorder,
+            },
+          ]}
+        >
+          <View style={styles.summaryStatItem}>
+            <Text style={[styles.summaryStatVal, { color: theme.primary }]}>
+              {totalPaidDaysAvailable}
+            </Text>
+            <Text style={[styles.summaryStatLbl, { color: theme.textMuted }]}>Days Available</Text>
+          </View>
+          <View style={[styles.summaryDivider, { backgroundColor: theme.cardBorder }]} />
+          <View style={styles.summaryStatItem}>
+            <Text style={[styles.summaryStatVal, { color: theme.accent }]}>{permBal}h</Text>
+            <Text style={[styles.summaryStatLbl, { color: theme.textMuted }]}>Short Permission</Text>
+          </View>
+          <View style={[styles.summaryDivider, { backgroundColor: theme.cardBorder }]} />
+          <View style={styles.summaryStatItem}>
+            <Text style={[styles.summaryStatVal, { color: theme.textPrimary }]}>{leaveCards.length - 1}</Text>
+            <Text style={[styles.summaryStatLbl, { color: theme.textMuted }]}>Leave Categories</Text>
+          </View>
+        </View>
+
+        {/* Dynamic Interactive Grid of Animated Donut Graphs */}
         <View style={styles.donutGrid2x2}>
-          {[
-            {
-              id: 'cl',
-              code: 'CL',
-              fullName: 'Casual Leave',
-              subText: 'Annual Quota',
-              available: casualBal,
-              total: totalCasual,
-              color: theme.primary,
-            },
-            {
-              id: 'sl',
-              code: 'SL',
-              fullName: 'Sick Leave',
-              subText: 'Medical Leave',
-              available: sickBal,
-              total: totalSick,
-              color: theme.warning,
-            },
-            {
-              id: 'el',
-              code: 'EL',
-              fullName: 'Earned Leave',
-              subText: 'Privilege Quota',
-              available: earnedBal,
-              total: totalEarned,
-              color: theme.success,
-            },
-            {
-              id: 'perm',
-              code: 'PERM',
-              fullName: 'Short Permission',
-              subText: permPeriod === 'year' ? 'Yearly Hours' : 'Monthly Hours',
-              available: permBal,
-              total: totalPermission,
-              color: theme.accent,
-            },
-          ].map((item) => (
-            <DonutChartItem
-              key={item.id}
-              id={item.id}
-              code={item.code}
-              fullName={item.fullName}
-              subText={item.subText}
-              available={item.available}
-              total={item.total}
-              color={item.color}
-              theme={theme}
-            />
-          ))}
+          {leaveCards.map((item) => {
+            const isSelected = item.isPermission
+              ? requestType === 'permission'
+              : requestType === 'leave' && leaveCategory === item.leaveKey;
+
+            return (
+              <DonutChartItem
+                key={item.id}
+                id={item.id}
+                code={item.code}
+                fullName={item.fullName}
+                subText={item.subText}
+                available={item.available}
+                total={item.total}
+                color={item.color}
+                theme={theme}
+                isSelected={isSelected}
+                onPress={() => {
+                  if (!isLeaveEligible) return;
+                  if (item.isPermission) {
+                    handleSwitchRequestType('permission');
+                  } else {
+                    handleSwitchRequestType('leave');
+                    if (item.leaveKey) {
+                      setLeaveCategory(item.leaveKey);
+                    }
+                  }
+                }}
+              />
+            );
+          })}
         </View>
       </View>
 
@@ -1966,29 +2122,93 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.2,
   },
-  // 2x2 Donut Grid Styles (Clean & Bold)
+  // Donut Grid & Interactive Card Styles (Clean, Adaptive & Modern)
+  chartSummaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    marginBottom: 14,
+  },
+  summaryStatItem: {
+    alignItems: 'center',
+    flex: 1,
+  },
+  summaryStatVal: {
+    fontSize: 16,
+    fontWeight: '900',
+    letterSpacing: -0.3,
+  },
+  summaryStatLbl: {
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  summaryDivider: {
+    width: 1,
+    height: 24,
+  },
   donutGrid2x2: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    rowGap: 18,
-    columnGap: 12,
+    rowGap: 12,
+    columnGap: 10,
     justifyContent: 'space-between',
     paddingVertical: 4,
   },
   donutCard: {
-    width: '47.5%',
+    width: '48%',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 6,
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    borderRadius: 18,
+    position: 'relative',
+    marginVertical: 2,
+  },
+  donutCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
     paddingHorizontal: 4,
+    marginBottom: 6,
+  },
+  donutCodeBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  donutCodeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  donutSelectedPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  donutSelectedText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#ffffff',
+  },
+  donutTapHint: {
+    fontSize: 9.5,
+    fontWeight: '600',
+    opacity: 0.7,
   },
   donutRingWrapper: {
-    width: 96,
-    height: 96,
+    width: 88,
+    height: 88,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
-    marginBottom: 8,
+    marginBottom: 6,
   },
   donutCenterOverlay: {
     position: 'absolute',
@@ -2000,7 +2220,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   donutCenterCount: {
-    fontSize: 15.5,
+    fontSize: 14.5,
     fontWeight: '900',
     letterSpacing: -0.3,
   },
@@ -2010,7 +2230,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   donutLeaveName: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '800',
     textAlign: 'center',
     letterSpacing: -0.1,
