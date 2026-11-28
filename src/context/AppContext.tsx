@@ -1671,6 +1671,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             approvalSteps: updatedSteps,
           };
 
+          const deductLeaveBalance = (leave: LeaveRequest) => {
+            const typeStr = String(leave.type || '').toUpperCase();
+            if (typeStr.includes('LOP') || typeStr.includes('LOSS') || typeStr.includes('PERMISSION') || typeStr.includes('SHORT')) return;
+            let leaveKey = 'CL';
+            if (typeStr.includes('SICK') || typeStr.includes('SL')) {
+              leaveKey = 'SL';
+            } else if (typeStr.includes('EARNED') || typeStr.includes('EL')) {
+              leaveKey = 'EL';
+            } else if (typeStr.includes('CASUAL') || typeStr.includes('CL')) {
+              leaveKey = 'CL';
+            } else if (typeStr.includes('(') && typeStr.includes(')')) {
+              const match = typeStr.match(/\(([^)]+)\)/);
+              if (match) leaveKey = match[1].trim().toUpperCase();
+            }
+
+            const numDays = parseFloat(String(leave.days || '1').replace(/[^\d.]/g, '')) || 1;
+            const targetEmp = employees.find(
+              (e) => e.id === leave.employeeId || (e.empCode && e.empCode === leave.employeeId) || (e.name && e.name.toLowerCase() === leave.employeeName?.toLowerCase())
+            );
+
+            if (targetEmp && numDays > 0) {
+              const currentBal = targetEmp.leaveBalances?.[leaveKey] ?? (leaveKey === 'CL' ? 12 : leaveKey === 'SL' ? 8 : 15);
+              const newBal = Math.max(0, currentBal - numDays);
+              const updatedEmp = {
+                ...targetEmp,
+                leaveBalances: {
+                  ...(targetEmp.leaveBalances || {}),
+                  [leaveKey]: newBal,
+                },
+                updatedAt: now,
+              };
+              setEmployees((prev) => prev.map((e) => (e.id === targetEmp.id ? updatedEmp : e)));
+              if (currentUser && (currentUser.id === targetEmp.id || currentUser.empCode === targetEmp.empCode)) {
+                const updatedCurr = { ...currentUser, leaveBalances: updatedEmp.leaveBalances };
+                setCurrentUser(updatedCurr);
+                AsyncStorage.setItem(AUTH_USER_KEY, JSON.stringify(updatedCurr)).catch(() => {});
+              }
+              mutateTable('employees', { tenantId, ...updatedEmp }).catch(() => {});
+            }
+          };
+
+          deductLeaveBalance(updatedLeave);
           setLeaves((prev) => prev.map((l) => (l.id === leaveId ? updatedLeave : l)));
           await mutateTable('leaves', updatedLeave);
           return true;
@@ -1732,6 +1774,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           actedAt: now,
           approvalSteps: updatedSteps,
         };
+
+        if (finalStatus === 'Approved') {
+          const typeStr = String(targetLeave.type || '').toUpperCase();
+          if (!typeStr.includes('LOP') && !typeStr.includes('LOSS') && !typeStr.includes('PERMISSION') && !typeStr.includes('SHORT')) {
+            let leaveKey = 'CL';
+            if (typeStr.includes('SICK') || typeStr.includes('SL')) {
+              leaveKey = 'SL';
+            } else if (typeStr.includes('EARNED') || typeStr.includes('EL')) {
+              leaveKey = 'EL';
+            } else if (typeStr.includes('CASUAL') || typeStr.includes('CL')) {
+              leaveKey = 'CL';
+            } else if (typeStr.includes('(') && typeStr.includes(')')) {
+              const match = typeStr.match(/\(([^)]+)\)/);
+              if (match) leaveKey = match[1].trim().toUpperCase();
+            }
+
+            const numDays = parseFloat(String(targetLeave.days || '1').replace(/[^\d.]/g, '')) || 1;
+            const targetEmp = employees.find(
+              (e) => e.id === targetLeave.employeeId || (e.empCode && e.empCode === targetLeave.employeeId) || (e.name && e.name.toLowerCase() === targetLeave.employeeName?.toLowerCase())
+            );
+
+            if (targetEmp && numDays > 0) {
+              const currentBal = targetEmp.leaveBalances?.[leaveKey] ?? (leaveKey === 'CL' ? 12 : leaveKey === 'SL' ? 8 : 15);
+              const newBal = Math.max(0, currentBal - numDays);
+              const updatedEmp = {
+                ...targetEmp,
+                leaveBalances: {
+                  ...(targetEmp.leaveBalances || {}),
+                  [leaveKey]: newBal,
+                },
+                updatedAt: now,
+              };
+              setEmployees((prev) => prev.map((e) => (e.id === targetEmp.id ? updatedEmp : e)));
+              if (currentUser && (currentUser.id === targetEmp.id || currentUser.empCode === targetEmp.empCode)) {
+                const updatedCurr = { ...currentUser, leaveBalances: updatedEmp.leaveBalances };
+                setCurrentUser(updatedCurr);
+                AsyncStorage.setItem(AUTH_USER_KEY, JSON.stringify(updatedCurr)).catch(() => {});
+              }
+              mutateTable('employees', { tenantId, ...updatedEmp }).catch(() => {});
+            }
+          }
+        }
 
         setLeaves((prev) => prev.map((l) => (l.id === leaveId ? updatedLeave : l)));
         await mutateTable('leaves', updatedLeave);

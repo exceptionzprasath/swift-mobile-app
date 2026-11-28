@@ -1003,7 +1003,10 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   const dynamicLeaveRows = useMemo(() => {
     const rows = configuredLeaveTypes.map((lt: any) => {
       const isLop = (lt.id || '').toLowerCase() === 'lop' || (lt.name || '').toLowerCase().includes('loss') || (lt.name || '').toLowerCase().includes('lop');
-      const opening = isLop ? 0 : (typeof lt.days === 'number' ? lt.days : (parseFloat(lt.days) || 0));
+      const code = String(lt.code || lt.id).toUpperCase();
+      const codeAlias = code === 'CL' ? 'CL' : code === 'SL' ? 'SL' : code === 'EL' ? 'EL' : (lt.name?.toLowerCase().includes('casual') ? 'CL' : lt.name?.toLowerCase().includes('sick') ? 'SL' : lt.name?.toLowerCase().includes('earned') ? 'EL' : code);
+      const customBal = currentUser?.leaveBalances?.[codeAlias] !== undefined ? Number(currentUser.leaveBalances[codeAlias]) : undefined;
+      const defaultOpening = isLop ? 0 : (typeof lt.days === 'number' ? lt.days : (parseFloat(lt.days) || 0));
       const credit = isLop ? 0 : (typeof lt.credit === 'number' ? lt.credit : 0);
       const used = userApprovedLeaves
         .filter((l: any) => {
@@ -1016,7 +1019,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
           return lType.includes(targetName) || lType === targetId;
         })
         .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
-      const balance = isLop ? 0 : Math.max(0, opening + credit - used);
+      const opening = isLop ? 0 : (customBal !== undefined ? Math.max(customBal + used, defaultOpening) : defaultOpening);
+      const balance = isLop ? 0 : (customBal !== undefined ? Math.max(0, customBal) : Math.max(0, opening + credit - used));
       return {
         id: lt.id,
         name: lt.name,
@@ -1043,7 +1047,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     }
 
     return rows;
-  }, [configuredLeaveTypes, userApprovedLeaves]);
+  }, [configuredLeaveTypes, userApprovedLeaves, currentUser?.leaveBalances]);
 
   // Dynamic Permission Types from company settings (backend config)
   const configuredPermissionTypes = useMemo(() => {
