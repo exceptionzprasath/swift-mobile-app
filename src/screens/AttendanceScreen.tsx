@@ -1002,17 +1002,21 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   // Dynamic leave balances from backend settings & approved leave records
   const dynamicLeaveRows = useMemo(() => {
     const rows = configuredLeaveTypes.map((lt: any) => {
-      const opening = typeof lt.days === 'number' ? lt.days : (parseFloat(lt.days) || 0);
-      const credit = typeof lt.credit === 'number' ? lt.credit : 0;
+      const isLop = (lt.id || '').toLowerCase() === 'lop' || (lt.name || '').toLowerCase().includes('loss') || (lt.name || '').toLowerCase().includes('lop');
+      const opening = isLop ? 0 : (typeof lt.days === 'number' ? lt.days : (parseFloat(lt.days) || 0));
+      const credit = isLop ? 0 : (typeof lt.credit === 'number' ? lt.credit : 0);
       const used = userApprovedLeaves
         .filter((l: any) => {
           const lType = (l.type || '').toLowerCase();
+          if (isLop) {
+            return lType.includes('loss') || lType.includes('lop');
+          }
           const targetName = (lt.name || '').toLowerCase();
           const targetId = (lt.id || '').toLowerCase();
           return lType.includes(targetName) || lType === targetId;
         })
         .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
-      const balance = Math.max(0, opening + credit - used);
+      const balance = isLop ? 0 : Math.max(0, opening + credit - used);
       return {
         id: lt.id,
         name: lt.name,
@@ -1023,11 +1027,11 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       };
     });
 
-    const usedLOP = userApprovedLeaves
-      .filter((l: any) => (l.type || '').toLowerCase().includes('loss') || (l.type || '').toLowerCase().includes('lop'))
-      .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
-
-    if (usedLOP > 0 || !rows.some((r) => r.name.toLowerCase().includes('loss'))) {
+    const hasLop = rows.some((r) => (r.id || '').toLowerCase() === 'lop' || r.name.toLowerCase().includes('loss') || r.name.toLowerCase().includes('lop'));
+    if (!hasLop) {
+      const usedLOP = userApprovedLeaves
+        .filter((l: any) => (l.type || '').toLowerCase().includes('loss') || (l.type || '').toLowerCase().includes('lop'))
+        .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
       rows.push({
         id: 'lop',
         name: 'Loss of Pay (LOP)',
@@ -1665,7 +1669,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <Text style={[styles.tableHeaderCell, { flex: 1 }]}>Balance</Text>
               </View>
               {dynamicLeaveRows.map((row, rIdx) => (
-                <View key={row.id || rIdx} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
+                <View key={`leave-row-${row.id || 'row'}-${rIdx}`} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
                   <Text style={[styles.tableDataCell, { flex: 2, textAlign: 'left', fontWeight: '700' }]}>{row.name}</Text>
                   <Text style={[styles.tableDataCell, { flex: 1 }]}>{row.opening}</Text>
                   <Text style={[styles.tableDataCell, { flex: 1 }]}>{row.credit}</Text>
@@ -1685,7 +1689,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <Text style={[styles.tableHeaderCell, { flex: 1.2 }]}>Balance</Text>
               </View>
               {dynamicPermissionRows.map((row, rIdx) => (
-                <View key={row.id || rIdx} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
+                <View key={`perm-row-${row.id || 'row'}-${rIdx}`} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
                   <Text style={[styles.tableDataCell, { flex: 2, textAlign: 'left', fontWeight: '700' }]}>{row.name}</Text>
                   <Text style={[styles.tableDataCell, { flex: 1.2 }]}>{row.maxHours}h ({row.maxRequests} req)</Text>
                   <Text style={[styles.tableDataCell, { flex: 1, color: row.usedHours > 0 ? '#ef4444' : theme.textMuted }]}>{row.usedHours}h ({row.usedRequests})</Text>
@@ -1904,9 +1908,9 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <>
                   <Text style={[styles.formLabel, { color: theme.textPrimary }]}>Leave Category</Text>
                   <View style={styles.categoryPillsRow}>
-                    {configuredLeaveTypes.map((lt: any) => (
+                    {configuredLeaveTypes.map((lt: any, ltIdx: number) => (
                       <TouchableOpacity
-                        key={lt.id || lt.name}
+                        key={`cat-${lt.id || lt.name || 'cat'}-${ltIdx}`}
                         style={[
                           styles.catPill,
                           { backgroundColor: theme.inputBg },

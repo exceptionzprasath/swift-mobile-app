@@ -308,17 +308,19 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
   // Custom company-configured leaves (from companyConfig.leaveTypes AND companyConfig.leavePolicies)
   const customConfiguredLeaves = useMemo(() => {
-    const standard = ['cl', 'sl', 'el', 'CL', 'SL', 'EL'];
+    const standard = ['cl', 'sl', 'el', 'CL', 'SL', 'EL', 'lop', 'LOP'];
     const types: any[] = ((companyConfig as any)?.leaveTypes || []).filter(
       (lt: any) =>
         lt.isCustom ||
         (!standard.includes(String(lt.id || '').toLowerCase()) &&
-          !standard.includes(String(lt.code || '').toUpperCase()))
+          !standard.includes(String(lt.code || '').toUpperCase()) &&
+          !String(lt.name || '').toLowerCase().includes('loss') &&
+          !String(lt.name || '').toLowerCase().includes('lop'))
     );
 
     const policies = (companyConfig as any)?.leavePolicies || {};
     const policyKeys = Object.keys(policies).filter(
-      (k) => !['CL', 'SL', 'EL'].includes(k.toUpperCase())
+      (k) => !['CL', 'SL', 'EL', 'LOP'].includes(k.toUpperCase())
     );
 
     const list: Array<{ id: string; name: string; code: string; days?: number; isCustom: boolean }> = [];
@@ -489,15 +491,17 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       });
     });
 
-    list.push({
-      key: 'LOP',
-      name: 'Loss of Pay (LOP)',
-      code: 'LOP',
-      balance: 999,
-      total: 0,
-      isLOP: true,
-      color: '#f43f5e',
-    });
+    if (!list.some((o) => o.key === 'LOP' || o.code === 'LOP')) {
+      list.push({
+        key: 'LOP',
+        name: 'Loss of Pay (LOP)',
+        code: 'LOP',
+        balance: 999,
+        total: 0,
+        isLOP: true,
+        color: '#f43f5e',
+      });
+    }
 
     return list;
   }, [casualBal, sickBal, earnedBal, totalCasual, totalSick, totalEarned, customConfiguredLeaves, theme]);
@@ -1115,14 +1119,14 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
         {/* Dynamic Interactive Grid of Animated Donut Graphs (User-Configured 2-4 Cards) */}
         <View style={styles.donutGrid2x2}>
-          {displayedDonutCards.map((item) => {
+          {displayedDonutCards.map((item, dIdx) => {
             const isSelected = item.isPermission
               ? requestType === 'permission'
               : requestType === 'leave' && leaveCategory === item.leaveKey;
 
             return (
               <DonutChartItem
-                key={item.id}
+                key={`donut-${item.id}-${dIdx}`}
                 id={item.id}
                 code={item.code}
                 fullName={item.fullName}
@@ -1855,11 +1859,11 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             </View>
 
             <ScrollView style={{ maxHeight: 380 }} contentContainerStyle={{ paddingVertical: 6 }}>
-              {allLeaveOptions.map((opt) => {
+              {allLeaveOptions.map((opt, oIdx) => {
                 const isSelected = leaveCategory === opt.key;
                 return (
                   <TouchableOpacity
-                    key={opt.key}
+                    key={`opt-${opt.key}-${oIdx}`}
                     style={[
                       styles.dropdownOptionItem,
                       { borderColor: theme.cardBorder },
@@ -1966,13 +1970,13 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             </View>
 
             <ScrollView style={{ maxHeight: 380 }} contentContainerStyle={{ paddingVertical: 6 }}>
-              {leaveCards.map((card) => {
+              {leaveCards.map((card, cIdx) => {
                 const isChecked = tempSelectedIds.includes(card.id);
                 const isLimitReached = !isChecked && tempSelectedIds.length >= 4;
 
                 return (
                   <TouchableOpacity
-                    key={card.id}
+                    key={`card-${card.id}-${cIdx}`}
                     style={[
                       styles.dropdownOptionItem,
                       { borderColor: theme.cardBorder },
