@@ -21,6 +21,7 @@ import { ThemePaletteModal } from '../components/ThemePaletteModal';
 import { useAppContext, EmployeeDocument, FamilyMember, EducationEntry, ExperienceEntry, Employee } from '../context/AppContext';
 import { calculateProfileCompletion } from '../utils/profileCompletion';
 import { getAppVersion } from '../utils/version';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 
@@ -45,7 +46,11 @@ export function ProfileScreen({
   onLogout,
 }: ProfileScreenProps) {
   const insets = useSafeAreaInsets();
-  const { currentUser, employees, companyConfig, refreshData, requests, applyUnifiedRequest, registerEmployeeFace } = useAppContext();
+  const { currentUser, employees, companyConfig, roster, refreshData, requests, applyUnifiedRequest, registerEmployeeFace } = useAppContext();
+  const resolvedShift = useMemo(
+    () => resolveEmployeeShift(currentUser, companyConfig, roster),
+    [currentUser, companyConfig, roster]
+  );
   const [activeTab, setActiveTab] = useState<ProfileSectionTab>(initialTab || 'work');
   const [refreshing, setRefreshing] = useState(false);
   const [showMaskedData, setShowMaskedData] = useState(false);
@@ -1165,13 +1170,13 @@ export function ProfileScreen({
             <View style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}>
               <Text style={[styles.infoLabel, { color: theme.textMuted }]}>Shift & Timings</Text>
               <Text style={[styles.infoVal, { color: theme.textPrimary }]}>
-                {currentUser?.shift || `Regular Shift (${currentUser?.shiftStart || '09:00'} - ${currentUser?.shiftEnd || '18:00'})`}
+                {resolvedShift.displayText}
               </Text>
             </View>
             <View style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}>
               <Text style={[styles.infoLabel, { color: theme.textMuted }]}>Grace Period</Text>
               <Text style={[styles.infoVal, { color: theme.primary }]}>
-                {currentUser?.graceTime === 'always' ? 'Flexible (Always)' : `${currentUser?.graceTime || '15'} mins (Morning) • ${currentUser?.afternoonGraceTime || '15'} mins (Afternoon)`}
+                {resolvedShift.graceDisplayText}
               </Text>
             </View>
             <View style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}>

@@ -2,9 +2,11 @@ import React, { createContext, useContext, useState, useEffect, useRef } from 'r
 import { AppState, AppStateStatus, Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { fetchInitialState, mutateTable, verifyFace, registerFace, uploadFile, checkEmployeeStatus, BACKEND_URL } from '../services/api';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const AUTH_USER_KEY = '@swift_auth_user';
 const AUTH_TENANT_KEY = '@swift_tenant_id';
+const AUTH_CONFIG_KEY = '@swift_company_config';
 
 export interface FamilyMember {
   name: string;
@@ -81,6 +83,8 @@ export interface Employee {
   afternoonGraceTime?: "always" | "10" | "15" | "20" | "25" | "30";
   allowHalfDayLogin?: boolean;
   halfDayLoginTime?: string;
+  allowRestDayWorkAttendance?: boolean;
+  attendanceProfile?: any;
   weeklyOff?: string;
   // Personal Details
   gender?: "male" | "female" | "other";
@@ -160,6 +164,13 @@ export interface Employee {
     branchId?: string;
     notes?: string;
   }>;
+  leaveBalances?: {
+    CL?: number;
+    SL?: number;
+    EL?: number;
+    [k: string]: number | undefined;
+  };
+  qualifyingWorkingDaysCounter?: number;
 }
 
 export interface EmployeeDocument {
@@ -488,7 +499,7 @@ export interface AppContextType {
   refreshData: () => Promise<void>;
   clockIn: (photoDataUrl?: string, verificationMethod?: string) => Promise<ClockResult>;
   clockOut: (photoDataUrl?: string, verificationMethod?: string) => Promise<ClockResult>;
-  applyLeave: (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>) => Promise<boolean>;
+  applyLeave: (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>) => Promise<{ success: boolean; error?: string; code?: string }>;
   actOnLeave: (leaveId: string, action: 'approve' | 'approve_forward' | 'approve_close' | 'reject' | 'escalate', comment?: string) => Promise<boolean>;
   actOnAttendanceRequest: (requestId: string, action: 'approve' | 'approve_forward' | 'approve_close' | 'reject' | 'escalate', comment?: string) => Promise<boolean>;
   applyUnifiedRequest: (params: {
@@ -684,10 +695,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const restoreSession = async () => {
       try {
-        const [savedUserJson, savedTenant] = await Promise.all([
+        const [savedUserJson, savedTenant, savedConfigJson] = await Promise.all([
           AsyncStorage.getItem(AUTH_USER_KEY),
           AsyncStorage.getItem(AUTH_TENANT_KEY),
+          AsyncStorage.getItem(AUTH_CONFIG_KEY),
         ]);
+
+        if (savedConfigJson) {
+          try {
+            const parsedConfig = JSON.parse(savedConfigJson);
+            setCompanyConfig(parsedConfig);
+          } catch (e) {}
+        }
 
         if (savedUserJson) {
           const parsedUser: Employee = JSON.parse(savedUserJson);
@@ -746,15 +765,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const companyName = data?.companyName || data?.config?.companyName || data?.company?.companyName || currentUser?.companyName;
-    setCompanyConfig((prev: any) => ({
-      ...(prev || {}),
+    const mergedConfig = {
+      ...(companyConfig || {}),
       ...(data || {}),
       ...(data?.config || {}),
       ...(data?.company || {}),
       ...(data?.settings || {}),
       ...(data?.branding || {}),
-      companyName: companyName || prev?.companyName || 'SWIFT HRMS',
-    }));
+      companyName: companyName || companyConfig?.companyName || 'SWIFT HRMS',
+    };
+    setCompanyConfig(mergedConfig);
+    AsyncStorage.setItem(AUTH_CONFIG_KEY, JSON.stringify(mergedConfig)).catch(() => {});
 
     // Synchronize currentUser with the latest record from backend
     setCurrentUser((prev) => {
@@ -883,6 +904,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           bankAccount: found.bankAccount || (found.bankAcc ? `Bank A/C: ${found.bankAcc}` : (found.bankName ? `${found.bankName}` : undefined)),
           panNumber: found.panNumber || found.pan,
           basic: found.basic || 0,
+          leaveBalances: found.leaveBalances,
+          qualifyingWorkingDaysCounter: found.qualifyingWorkingDaysCounter,
         };
 
         setCurrentUser(authenticatedEmployee);
@@ -913,27 +936,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return false;
   };
 
+  // Helper to parse time strings (12h AM/PM or 24h) to minutes from midnight
+  const parseTimeStrToMinutes = (s?: string): number => {
+    if (!s) return -1;
+    let cleaned = s.trim().replace(/[\u202F\u00A0]/g, ' ').toLowerCase();
+    if (cleaned.includes('t')) {
+      const part = cleaned.split('t')[1];
+      if (part) cleaned = part.split('.')[0].replace('z', '').trim();
+    }
+    const match = cleaned.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i);
+    if (!match) return -1;
+    let h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    const meridiem = match[3]?.toLowerCase();
+    if (meridiem === 'pm' && h < 12) h += 12;
+    if (meridiem === 'am' && h === 12) h = 0;
+    return h * 60 + m;
+  };
+
   // Helper to compute hours worked
   const calculateHoursWorked = (inTimeStr?: string, outTimeStr?: string): number => {
     if (!inTimeStr || !outTimeStr) return 0;
     try {
-      const parseTime = (s: string) => {
-        let cleaned = s.trim().replace(/[\u202F\u00A0]/g, ' ').toLowerCase();
-        if (cleaned.includes('t')) {
-          const part = cleaned.split('t')[1];
-          if (part) cleaned = part.split('.')[0].replace('z', '').trim();
-        }
-        const match = cleaned.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i);
-        if (!match) return -1;
-        let h = parseInt(match[1], 10);
-        const m = parseInt(match[2], 10);
-        const meridiem = match[3]?.toLowerCase();
-        if (meridiem === 'pm' && h < 12) h += 12;
-        if (meridiem === 'am' && h === 12) h = 0;
-        return h * 60 + m;
-      };
-      let inMins = parseTime(inTimeStr);
-      let outMins = parseTime(outTimeStr);
+      let inMins = parseTimeStrToMinutes(inTimeStr);
+      let outMins = parseTimeStrToMinutes(outTimeStr);
       if (inMins < 0 || outMins < 0) return 0;
       // If outMins is before inMins on a morning punch, adjust by 12 hours
       if (inMins < 720 && outMins < inMins && (outMins + 720) < 1440) {
@@ -971,15 +997,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       (r) => (r.employeeId === empId || r.empCode === currentUser?.empCode) && (r.date === localToday || r.date === todayStr)
     );
 
-    const isRosterWeeklyOff =
+    const dayOfWeek = d.getDay(); // 0 is Sunday, 6 is Saturday
+    const shiftList = companyConfig?.shifts || [];
+    const empShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
+    const isShiftSatWorking = empShift?.isSaturdayWorking !== false;
+
+    // 1. Check if today is a designated Weekly Off or Holiday
+    let isRosterWeeklyOff =
       todayRoster?.shiftId === 'off' ||
       todayRoster?.shiftName === 'Weekly Off' ||
       todayRoster?.shiftName?.toLowerCase().includes('off');
 
-    if (isRosterWeeklyOff) {
+    if (dayOfWeek === 6 && isShiftSatWorking && (todayRoster?.shiftName === 'Weekly Off' || !todayRoster?.shiftName)) {
+      isRosterWeeklyOff = false;
+    }
+
+    // 2. Check calendar holiday
+    const matchedHoliday = (holidays || []).find(
+      (h) => (h.date === localToday || h.date === todayStr) && h.status !== 'inactive'
+    );
+    const isHoliday = Boolean(matchedHoliday);
+
+    // 3. Check regular weekly off (Sunday / Saturday / Profile weekly off)
+    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const currentDayName = dayNames[dayOfWeek];
+
+    const weeklyOffList = Array.isArray(currentUser?.attendanceProfile?.weeklyOff)
+      ? currentUser.attendanceProfile.weeklyOff
+      : typeof currentUser?.weeklyOff === 'string'
+      ? currentUser.weeklyOff.split(',').map((s: string) => s.trim())
+      : ['Sunday'];
+
+    const isProfileWeeklyOff = weeklyOffList.some(
+      (w: string) => w.toLowerCase() === currentDayName.toLowerCase() && !(dayOfWeek === 6 && isShiftSatWorking)
+    );
+
+    const isShiftSunOff = dayOfWeek === 0;
+    const isWeeklyOff = isRosterWeeklyOff || isProfileWeeklyOff || isShiftSunOff;
+    const isRestDay = isWeeklyOff || isHoliday;
+
+    // 4. Verify employee authorization for Rest Day Work Attendance
+    const isRestDayAttendanceAllowed = Boolean(
+      currentUser?.allowRestDayWorkAttendance ||
+      currentUser?.attendanceProfile?.allowRestDayWorkAttendance
+    );
+
+    if (isRestDay && !isRestDayAttendanceAllowed) {
       return {
         success: false,
-        reason: 'Attendance Restricted: Today is designated as Weekly Off in the Swift Roster.',
+        reason: isHoliday
+          ? `Attendance Restricted: Today is a company Holiday (${matchedHoliday?.name || 'Public Holiday'}). Rest-day attendance is not enabled for your account by your administrator.`
+          : `Attendance Restricted: Today is a scheduled Weekly Off (${currentDayName}). Rest-day attendance is not enabled for your account by your administrator.`,
       };
     }
 
@@ -996,25 +1064,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const timeStr = formatPunchTime(d);
     const photoToSave = (faceResult?.url && faceResult.url.startsWith('http')) ? faceResult.url : photoDataUrl;
 
-    // Evaluate punctuality & late status based on roster/shift config
-    const shiftList = companyConfig?.shifts || [];
-    const effectiveShiftId = todayRoster ? todayRoster.shiftId : currentUser?.shiftId;
-    const assignedShift = shiftList.find((s: any) => s.id === effectiveShiftId) || shiftList[0] || { start: '09:00', end: '18:00' };
-    const shiftStartStr = todayRoster?.shiftStart || currentUser?.shiftStart || assignedShift?.start || '09:00';
-    const graceSetting = todayRoster?.graceTime || currentUser?.graceTime || assignedShift?.graceTime || '15';
-    const halfDayLoginTimeStr = todayRoster?.halfDayLoginTime || currentUser?.halfDayLoginTime || assignedShift?.halfDayLoginTime || '12:00';
+    // Evaluate punctuality & late status based on resolved shift
+    const resolvedShift = resolveEmployeeShift(currentUser, companyConfig, roster);
+    const shiftStartStr = resolvedShift.start;
+    const graceSetting = resolvedShift.graceTime;
+    const halfDayLoginTimeStr = resolvedShift.halfDayLoginTime;
+    const shiftEndStr = resolvedShift.end;
 
-    const [startH, startM] = shiftStartStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const shiftStartMins = startH * 60 + startM;
-    const morningGraceMins = graceSetting === 'always' ? 9999 : (parseInt(graceSetting, 10) || 15);
+    const parsedStart = parseTimeStrToMinutes(shiftStartStr);
+    const shiftStartMins = parsedStart >= 0 ? parsedStart : 540;
+    const morningGraceMins = resolvedShift.isFlexibleGrace ? 9999 : (parseInt(graceSetting, 10) || 15);
     const morningCutoffMins = shiftStartMins + morningGraceMins;
 
-    const [halfH, halfM] = halfDayLoginTimeStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const halfDayMins = halfH * 60 + halfM;
+    const parsedHalfDay = parseTimeStrToMinutes(halfDayLoginTimeStr);
+    const halfDayMins = parsedHalfDay >= 0 ? parsedHalfDay : 720;
 
-    const shiftEndStr = todayRoster?.shiftEnd || currentUser?.shiftEnd || assignedShift?.end || '18:00';
-    const [endH, endM] = shiftEndStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const shiftEndMins = endH * 60 + endM;
+    const parsedEnd = parseTimeStrToMinutes(shiftEndStr);
+    const shiftEndMins = parsedEnd >= 0 ? parsedEnd : 1080;
 
     const currentMins = d.getHours() * 60 + d.getMinutes();
 
@@ -1022,8 +1088,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let punctualityTag: 'on-time' | 'within-grace' | 'late' | 'half-day' | 'invalid_punch' = 'on-time';
     let lateByMinutes: number | undefined = undefined;
 
-    if (currentMins >= shiftEndMins) {
-      // Punched in after shift period has ended (e.g., 9:26 PM for 09:00 - 18:00 shift)
+    if (resolvedShift.isFlexibleGrace) {
+      computedStatus = 'present';
+      punctualityTag = 'within-grace';
+      lateByMinutes = 0;
+    } else if (shiftEndMins > shiftStartMins && currentMins >= shiftEndMins) {
+      // Punched in after daytime shift period has ended (e.g., 9:26 PM for 09:00 - 18:00 shift)
       computedStatus = 'absent';
       punctualityTag = 'invalid_punch';
       lateByMinutes = currentMins - shiftStartMins;
@@ -1062,6 +1132,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       photoDataUrl: photoToSave || undefined,
       checkInPhoto: photoToSave || undefined,
       similarity: faceResult?.similarity || 99.4,
+      isRestDayWork: isRestDay,
+      restDayWorkStatus: isRestDay ? 'pending' : undefined,
     };
 
     setAttendance((prev) => {
@@ -1117,21 +1189,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const checkInTime = existing.checkIn || existing.clockIn || timeStr;
       const hours = calculateHoursWorked(checkInTime, timeStr);
 
-      const todayRoster = (roster || []).find(
-        (r: any) => (r.employeeId === empId || (currentUser?.empCode && r.empCode === currentUser.empCode)) && r.date === localToday
-      );
-
-      const effectiveShiftId = todayRoster?.shiftId || currentUser?.shiftId || 'shift-1';
-      const shiftList = companyConfig?.shifts || [
-        { id: 'shift-1', name: 'General Shift 4.30', start: '09:00', end: '16:30', graceTime: '15' },
-        { id: 'shift-2', name: 'Day Shift 6.00', start: '09:00', end: '18:00', graceTime: '15' },
-      ];
-      const assignedShift = shiftList.find((s: any) => s.id === effectiveShiftId) || shiftList[0] || { start: '09:00', end: '16:30' };
-      const shiftEndStr = todayRoster?.shiftEnd || currentUser?.shiftEnd || assignedShift?.end || '16:30';
+      const resolvedShift = resolveEmployeeShift(currentUser, companyConfig, roster);
+      const shiftEndStr = resolvedShift.end || '18:00';
       const [endH, endM] = shiftEndStr.split(':').map((x: string) => parseInt(x, 10) || 0);
       const shiftEndMins = endH * 60 + endM;
       const currentMins = d.getHours() * 60 + d.getMinutes();
-      const isEarlyOut = shiftEndMins > 0 && currentMins < shiftEndMins;
+      const isEarlyOut = !resolvedShift.isFlexibleGrace && shiftEndMins > 0 && currentMins < shiftEndMins;
       const earlyOutByMins = isEarlyOut ? shiftEndMins - currentMins : undefined;
 
       let newStatus = existing.status;
@@ -1251,7 +1314,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const applyLeave = async (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>): Promise<boolean> => {
+  const applyLeave = async (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>): Promise<{ success: boolean; error?: string; code?: string }> => {
     const isLopRequest =
       request.type?.toLowerCase().includes('lop') || request.type?.toLowerCase().includes('loss');
 
@@ -1280,7 +1343,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const usedHrs = periodLeaves.reduce((s, l) => s + (parseFloat(l.days) || 1), 0);
         const requestedHrs = parseFloat(request.days) || 1;
         if (usedHrs + requestedHrs > activePerm.maxHours) {
-          return false;
+          return { success: false, error: `Exceeds max allowed permission hours (${activePerm.maxHours} hrs per ${period}).` };
         }
       } else {
         const leaveTypes: Array<{ name: string; days?: number; permissionHours?: number; permissionPeriod?: string }> =
@@ -1308,13 +1371,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             const usedHrs = periodLeaves.reduce((s, l) => s + (parseFloat(l.days) || 1), 0);
             const requestedHrs = parseFloat(request.days) || 1;
             if (usedHrs + requestedHrs > matchedType.permissionHours) {
-              return false; // Caller (LeavesScreen) already shows alert via handleSubmit guard
+              return { success: false, error: `Exceeds max allowed permission hours (${matchedType.permissionHours} hrs per ${period}).` };
             }
           } else if (matchedType.days) {
             const usedDays = myLeaves.reduce((s, l) => s + (parseFloat(l.days) || 1), 0);
             const requestedDays = parseFloat(request.days) || 1;
             if (usedDays + requestedDays > matchedType.days) {
-              return false;
+              return { success: false, error: `Exceeds max allowed ${matchedType.name} days (${matchedType.days} days).` };
             }
           }
         }
@@ -1387,8 +1450,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     setLeaves((prev) => [newLeave, ...prev]);
-    await mutateTable('leaves', newLeave);
-    return true;
+
+    try {
+      const mutateRes = await mutateTable('leaves', newLeave);
+      if (mutateRes && !mutateRes.success) {
+        // Rollback optimistic update
+        setLeaves((prev) => prev.filter((l) => l.id !== newLeave.id));
+        return {
+          success: false,
+          error: mutateRes.error || 'Leave application rejected.',
+          code: mutateRes.code,
+        };
+      }
+      return { success: true };
+    } catch (err: any) {
+      setLeaves((prev) => prev.filter((l) => l.id !== newLeave.id));
+      return {
+        success: false,
+        error: err?.message || 'Failed to submit leave application.',
+      };
+    }
   };
 
   const applyGrievance = async (ticket: {
@@ -1689,6 +1770,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             approvalSteps: updatedSteps,
           };
 
+          const deductLeaveBalance = (leave: LeaveRequest) => {
+            const typeStr = String(leave.type || '').toUpperCase();
+            if (typeStr.includes('LOP') || typeStr.includes('LOSS') || typeStr.includes('PERMISSION') || typeStr.includes('SHORT')) return;
+            let leaveKey = 'CL';
+            if (typeStr.includes('SICK') || typeStr.includes('SL')) {
+              leaveKey = 'SL';
+            } else if (typeStr.includes('EARNED') || typeStr.includes('EL')) {
+              leaveKey = 'EL';
+            } else if (typeStr.includes('CASUAL') || typeStr.includes('CL')) {
+              leaveKey = 'CL';
+            } else if (typeStr.includes('(') && typeStr.includes(')')) {
+              const match = typeStr.match(/\(([^)]+)\)/);
+              if (match) leaveKey = match[1].trim().toUpperCase();
+            }
+
+            const numDays = parseFloat(String(leave.days || '1').replace(/[^\d.]/g, '')) || 1;
+            const targetEmp = employees.find(
+              (e) => e.id === leave.employeeId || (e.empCode && e.empCode === leave.employeeId) || (e.name && e.name.toLowerCase() === leave.employeeName?.toLowerCase())
+            );
+
+            if (targetEmp && numDays > 0) {
+              const currentBal = targetEmp.leaveBalances?.[leaveKey] ?? (leaveKey === 'CL' ? 12 : leaveKey === 'SL' ? 8 : 15);
+              const newBal = Math.max(0, currentBal - numDays);
+              const updatedEmp = {
+                ...targetEmp,
+                leaveBalances: {
+                  ...(targetEmp.leaveBalances || {}),
+                  [leaveKey]: newBal,
+                },
+                updatedAt: now,
+              };
+              setEmployees((prev) => prev.map((e) => (e.id === targetEmp.id ? updatedEmp : e)));
+              if (currentUser && (currentUser.id === targetEmp.id || currentUser.empCode === targetEmp.empCode)) {
+                const updatedCurr = { ...currentUser, leaveBalances: updatedEmp.leaveBalances };
+                setCurrentUser(updatedCurr);
+                AsyncStorage.setItem(AUTH_USER_KEY, JSON.stringify(updatedCurr)).catch(() => {});
+              }
+              mutateTable('employees', { tenantId, ...updatedEmp }).catch(() => {});
+            }
+          };
+
+          deductLeaveBalance(updatedLeave);
           setLeaves((prev) => prev.map((l) => (l.id === leaveId ? updatedLeave : l)));
           await mutateTable('leaves', updatedLeave);
           return true;
@@ -1750,6 +1873,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           actedAt: now,
           approvalSteps: updatedSteps,
         };
+
+        if (finalStatus === 'Approved') {
+          const typeStr = String(targetLeave.type || '').toUpperCase();
+          if (!typeStr.includes('LOP') && !typeStr.includes('LOSS') && !typeStr.includes('PERMISSION') && !typeStr.includes('SHORT')) {
+            let leaveKey = 'CL';
+            if (typeStr.includes('SICK') || typeStr.includes('SL')) {
+              leaveKey = 'SL';
+            } else if (typeStr.includes('EARNED') || typeStr.includes('EL')) {
+              leaveKey = 'EL';
+            } else if (typeStr.includes('CASUAL') || typeStr.includes('CL')) {
+              leaveKey = 'CL';
+            } else if (typeStr.includes('(') && typeStr.includes(')')) {
+              const match = typeStr.match(/\(([^)]+)\)/);
+              if (match) leaveKey = match[1].trim().toUpperCase();
+            }
+
+            const numDays = parseFloat(String(targetLeave.days || '1').replace(/[^\d.]/g, '')) || 1;
+            const targetEmp = employees.find(
+              (e) => e.id === targetLeave.employeeId || (e.empCode && e.empCode === targetLeave.employeeId) || (e.name && e.name.toLowerCase() === targetLeave.employeeName?.toLowerCase())
+            );
+
+            if (targetEmp && numDays > 0) {
+              const currentBal = targetEmp.leaveBalances?.[leaveKey] ?? (leaveKey === 'CL' ? 12 : leaveKey === 'SL' ? 8 : 15);
+              const newBal = Math.max(0, currentBal - numDays);
+              const updatedEmp = {
+                ...targetEmp,
+                leaveBalances: {
+                  ...(targetEmp.leaveBalances || {}),
+                  [leaveKey]: newBal,
+                },
+                updatedAt: now,
+              };
+              setEmployees((prev) => prev.map((e) => (e.id === targetEmp.id ? updatedEmp : e)));
+              if (currentUser && (currentUser.id === targetEmp.id || currentUser.empCode === targetEmp.empCode)) {
+                const updatedCurr = { ...currentUser, leaveBalances: updatedEmp.leaveBalances };
+                setCurrentUser(updatedCurr);
+                AsyncStorage.setItem(AUTH_USER_KEY, JSON.stringify(updatedCurr)).catch(() => {});
+              }
+              mutateTable('employees', { tenantId, ...updatedEmp }).catch(() => {});
+            }
+          }
+        }
 
         setLeaves((prev) => prev.map((l) => (l.id === leaveId ? updatedLeave : l)));
         await mutateTable('leaves', updatedLeave);

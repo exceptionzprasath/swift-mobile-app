@@ -15,6 +15,7 @@ import {
 import { ThemeColors } from '../theme/colors';
 import { Icon } from '../components/Icon';
 import Svg, { Circle, G } from 'react-native-svg';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAppContext, LeaveRequest } from '../context/AppContext';
 
 interface LeavesScreenProps {
@@ -30,6 +31,8 @@ const WEEK_DAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 
+const CUSTOM_LEAVE_COLORS = ['#8b5cf6', '#ec4899', '#06b6d4', '#f59e0b', '#10b981', '#6366f1'];
+
 interface DonutChartItemProps {
   id: string;
   code: string;
@@ -39,20 +42,25 @@ interface DonutChartItemProps {
   total: number;
   color: string;
   theme: ThemeColors;
+  isSelected?: boolean;
+  onPress?: () => void;
 }
 
 const DonutChartItem: React.FC<DonutChartItemProps> = React.memo(({
+  code,
   fullName,
   subText,
   available,
   total,
   color,
   theme,
+  isSelected,
+  onPress,
 }) => {
   const animValue = useRef(new Animated.Value(0)).current;
   const [displayed, setDisplayed] = useState(0);
 
-  const radius = 42;
+  const radius = 38;
   const circumference = 2 * Math.PI * radius;
   const targetFraction = Math.min(1, Math.max(0.04, available / (total || 1)));
 
@@ -98,31 +106,58 @@ const DonutChartItem: React.FC<DonutChartItemProps> = React.memo(({
   });
 
   return (
-    <View style={styles.donutCard}>
+    <TouchableOpacity
+      activeOpacity={0.75}
+      onPress={onPress}
+      style={[
+        styles.donutCard,
+        {
+          backgroundColor: isSelected
+            ? (theme.isDark ? color + '18' : color + '0F')
+            : (theme.isDark ? 'rgba(255, 255, 255, 0.03)' : '#f8fafc'),
+          borderColor: isSelected ? color : theme.cardBorder,
+          borderWidth: isSelected ? 1.5 : 1,
+        },
+      ]}
+    >
+      {/* Top Header Row with Code Pill & Active Badge */}
+      <View style={styles.donutCardHeader}>
+        <View style={[styles.donutCodeBadge, { backgroundColor: color + '22' }]}>
+          <Text style={[styles.donutCodeText, { color }]}>{code}</Text>
+        </View>
+        {isSelected ? (
+          <View style={[styles.donutSelectedPill, { backgroundColor: color }]}>
+            <Text style={styles.donutSelectedText}>Active</Text>
+          </View>
+        ) : (
+          <Text style={[styles.donutTapHint, { color: theme.textMuted }]}>Tap</Text>
+        )}
+      </View>
+
       {/* Bold Donut SVG Ring with Centered Count */}
       <View style={styles.donutRingWrapper}>
-        <Svg width={96} height={96} viewBox="0 0 96 96">
+        <Svg width={88} height={88} viewBox="0 0 88 88">
           {/* Background Track Circle */}
           <Circle
-            cx={48}
-            cy={48}
+            cx={44}
+            cy={44}
             r={radius}
             stroke={theme.isDark ? 'rgba(255, 255, 255, 0.08)' : '#e2e8f0'}
-            strokeWidth={9.5}
+            strokeWidth={8}
             fill="none"
           />
           {/* Active Bold Animated Progress Circle */}
           <AnimatedCircle
-            cx={48}
-            cy={48}
+            cx={44}
+            cy={44}
             r={radius}
             stroke={color}
-            strokeWidth={9.5}
+            strokeWidth={8}
             fill="none"
             strokeDasharray={circumference}
             strokeDashoffset={strokeDashoffset}
             strokeLinecap="round"
-            transform="rotate(-90 48 48)"
+            transform="rotate(-90 44 44)"
           />
         </Svg>
 
@@ -143,7 +178,7 @@ const DonutChartItem: React.FC<DonutChartItemProps> = React.memo(({
           {subText}
         </Text>
       </View>
-    </View>
+    </TouchableOpacity>
   );
 });
 
@@ -157,9 +192,16 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
   const { leaves, applyLeave, actOnLeave, canApproveLeaves, refreshData, currentUser, companyConfig } = useAppContext();
 
   const [requestType, setRequestType] = useState<'leave' | 'permission'>('leave');
-  const [leaveCategory, setLeaveCategory] = useState<'Casual' | 'Sick' | 'Earned' | 'LOP'>('Casual');
+  const [leaveCategory, setLeaveCategory] = useState<string>('Casual');
+  const [leaveDropdownVisible, setLeaveDropdownVisible] = useState(false);
+  const [daysInput, setDaysInput] = useState<string>('1');
   const [leaveDurationType, setLeaveDurationType] = useState<'single' | 'half' | 'range'>('single');
   const [halfDaySession, setHalfDaySession] = useState<'Morning (1st Half)' | 'Afternoon (2nd Half)'>('Morning (1st Half)');
+
+  // Visible Donut Leaves Customization State (Min 2, Max 4)
+  const [visibleDonutIds, setVisibleDonutIds] = useState<string[]>(['cl', 'sl', 'el', 'perm']);
+  const [customizeModalVisible, setCustomizeModalVisible] = useState(false);
+  const [tempSelectedIds, setTempSelectedIds] = useState<string[]>(['cl', 'sl', 'el', 'perm']);
 
   // Leave Date Selection
   const [startDate, setStartDate] = useState<Date>(new Date());
@@ -264,9 +306,88 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     .filter((l) => l.type.toLowerCase().includes('lop') || l.type.toLowerCase().includes('loss'))
     .reduce((sum, l) => sum + (parseFloat(l.days) || 1), 0);
 
-  const totalCasual = companyConfig?.leaveQuota?.casual || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('casual'))?.days || 12;
-  const totalSick = companyConfig?.leaveQuota?.sick || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('sick'))?.days || 8;
-  const totalEarned = companyConfig?.leaveQuota?.earned || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('earned'))?.days || 15;
+  // Custom company-configured leaves (from companyConfig.leaveTypes AND companyConfig.leavePolicies)
+  const customConfiguredLeaves = useMemo(() => {
+    const standard = ['cl', 'sl', 'el', 'CL', 'SL', 'EL', 'lop', 'LOP'];
+    const types: any[] = ((companyConfig as any)?.leaveTypes || []).filter(
+      (lt: any) =>
+        lt.isCustom ||
+        (!standard.includes(String(lt.id || '').toLowerCase()) &&
+          !standard.includes(String(lt.code || '').toUpperCase()) &&
+          !String(lt.name || '').toLowerCase().includes('loss') &&
+          !String(lt.name || '').toLowerCase().includes('lop'))
+    );
+
+    const policies = (companyConfig as any)?.leavePolicies || {};
+    const policyKeys = Object.keys(policies).filter(
+      (k) => !['CL', 'SL', 'EL', 'LOP'].includes(k.toUpperCase())
+    );
+
+    const list: Array<{ id: string; name: string; code: string; days?: number; isCustom: boolean }> = [];
+
+    types.forEach((lt) => {
+      const code = String(lt.code || lt.id).toUpperCase();
+      const policy = policies[code];
+      list.push({
+        id: String(lt.id),
+        name: String(lt.name || code),
+        code,
+        days: lt.days || policy?.cycleQuota || 10,
+        isCustom: true,
+      });
+    });
+
+    policyKeys.forEach((pk) => {
+      const code = pk.toUpperCase();
+      if (!list.some((l) => l.code === code)) {
+        list.push({
+          id: `custom_${code.toLowerCase()}`,
+          name: `${code} Policy`,
+          code,
+          days: policies[pk]?.cycleQuota || 10,
+          isCustom: true,
+        });
+      }
+    });
+
+    return list;
+  }, [companyConfig]);
+
+  // Check for admin-configured personalized leave balances on employee record
+  const customCL = currentUser?.leaveBalances?.CL !== undefined ? Number(currentUser.leaveBalances.CL) : null;
+  const customSL = currentUser?.leaveBalances?.SL !== undefined ? Number(currentUser.leaveBalances.SL) : null;
+  const customEL = currentUser?.leaveBalances?.EL !== undefined ? Number(currentUser.leaveBalances.EL) : null;
+
+  const defaultTotalCasual = companyConfig?.leaveQuota?.casual || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('casual'))?.days || 12;
+  const defaultTotalSick = companyConfig?.leaveQuota?.sick || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('sick'))?.days || 8;
+  const defaultTotalEarned = companyConfig?.leaveQuota?.earned || (companyConfig as any)?.leaveTypes?.find((l: any) => l.name?.toLowerCase().includes('earned'))?.days || 15;
+
+  const totalCasual = customCL !== null ? Math.max(customCL + usedCasual, defaultTotalCasual) : defaultTotalCasual;
+  const totalSick = customSL !== null ? Math.max(customSL + usedSick, defaultTotalSick) : defaultTotalSick;
+  const totalEarned = customEL !== null ? Math.max(customEL + usedEarned, defaultTotalEarned) : defaultTotalEarned;
+
+  // Custom leave balance resolver
+  const getCustomLeaveBalance = (catNameOrCode: string) => {
+    const matched = customConfiguredLeaves.find(
+      (lt: any) =>
+        lt.name?.toLowerCase() === catNameOrCode.toLowerCase() ||
+        lt.code?.toUpperCase() === catNameOrCode.toUpperCase()
+    );
+    if (!matched) return { total: 0, balance: 0, used: 0 };
+    const code = String(matched.code || matched.id).toUpperCase();
+    const used = userApprovedLeaves
+      .filter((l) => {
+        const t = (l.type || '').toLowerCase();
+        return t.includes(matched.name.toLowerCase().split(' ')[0]) || t.includes(code.toLowerCase());
+      })
+      .reduce((sum, l) => sum + (parseFloat(l.days) || 1), 0);
+    const customRecordBal =
+      currentUser?.leaveBalances?.[code] !== undefined ? Number(currentUser.leaveBalances[code]) : null;
+    const defaultTotal = matched.days || 10;
+    const total = customRecordBal !== null ? Math.max(customRecordBal + used, defaultTotal) : defaultTotal;
+    const balance = customRecordBal !== null ? Math.max(0, customRecordBal) : Math.max(0, total - used);
+    return { total, balance, used };
+  };
 
   // Permission quota: read from separate permissionTypes first, fallback to configured leaveType or legacy permissionQuota
   const activePermissionType = (companyConfig as any)?.permissionTypes?.[0] ||
@@ -295,9 +416,9 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     return sum + parsed;
   }, 0);
 
-  const casualBal = Math.max(0, totalCasual - usedCasual);
-  const sickBal = Math.max(0, totalSick - usedSick);
-  const earnedBal = Math.max(0, totalEarned - usedEarned);
+  const casualBal = customCL !== null ? Math.max(0, customCL) : Math.max(0, totalCasual - usedCasual);
+  const sickBal = customSL !== null ? Math.max(0, customSL) : Math.max(0, totalSick - usedSick);
+  const earnedBal = customEL !== null ? Math.max(0, customEL) : Math.max(0, totalEarned - usedEarned);
   const permBal = Math.max(0, totalPermission - usedPermission);
 
   // Determine remaining balance for the currently selected leave type/category
@@ -307,7 +428,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     if (leaveCategory === 'Sick') return sickBal;
     if (leaveCategory === 'Earned') return earnedBal;
     if (leaveCategory === 'LOP') return 999;
-    return 0;
+    return getCustomLeaveBalance(leaveCategory).balance;
   })();
   const currentLeaveTotal = (() => {
     if (requestType === 'permission') return totalPermission;
@@ -315,9 +436,234 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     if (leaveCategory === 'Sick') return totalSick;
     if (leaveCategory === 'Earned') return totalEarned;
     if (leaveCategory === 'LOP') return usedLOP;
-    return 0;
+    return getCustomLeaveBalance(leaveCategory).total;
   })();
   const isBalanceExhausted = leaveCategory === 'LOP' ? false : currentLeaveBalance <= 0;
+
+  // Complete List of All Leave Options for Dropdown
+  const allLeaveOptions = useMemo(() => {
+    const list: Array<{
+      key: string;
+      name: string;
+      code: string;
+      balance: number;
+      total: number;
+      isLOP?: boolean;
+      color: string;
+    }> = [
+      {
+        key: 'Casual',
+        name: 'Casual Leave',
+        code: 'CL',
+        balance: casualBal,
+        total: totalCasual,
+        color: theme.primary,
+      },
+      {
+        key: 'Sick',
+        name: 'Sick Leave',
+        code: 'SL',
+        balance: sickBal,
+        total: totalSick,
+        color: theme.warning,
+      },
+      {
+        key: 'Earned',
+        name: 'Earned Leave',
+        code: 'EL',
+        balance: earnedBal,
+        total: totalEarned,
+        color: theme.success,
+      },
+    ];
+
+    customConfiguredLeaves.forEach((lt: any, idx: number) => {
+      const code = String(lt.code || lt.id || 'C').toUpperCase();
+      const bal = getCustomLeaveBalance(lt.name);
+      const color = CUSTOM_LEAVE_COLORS[idx % CUSTOM_LEAVE_COLORS.length];
+      list.push({
+        key: lt.name,
+        name: lt.name,
+        code,
+        balance: bal.balance,
+        total: bal.total,
+        color,
+      });
+    });
+
+    if (!list.some((o) => o.key === 'LOP' || o.code === 'LOP')) {
+      list.push({
+        key: 'LOP',
+        name: 'Loss of Pay (LOP)',
+        code: 'LOP',
+        balance: 999,
+        total: 0,
+        isLOP: true,
+        color: '#f43f5e',
+      });
+    }
+
+    return list;
+  }, [casualBal, sickBal, earnedBal, totalCasual, totalSick, totalEarned, customConfiguredLeaves, theme]);
+
+  const leaveCards = useMemo(() => {
+    const list: Array<{
+      id: string;
+      code: string;
+      fullName: string;
+      subText: string;
+      available: number;
+      total: number;
+      color: string;
+      isPermission?: boolean;
+      leaveKey?: string;
+    }> = [
+      {
+        id: 'cl',
+        code: 'CL',
+        fullName: 'Casual Leave',
+        subText: 'Annual Quota',
+        available: casualBal,
+        total: totalCasual,
+        color: theme.primary,
+        leaveKey: 'Casual',
+      },
+      {
+        id: 'sl',
+        code: 'SL',
+        fullName: 'Sick Leave',
+        subText: 'Medical Leave',
+        available: sickBal,
+        total: totalSick,
+        color: theme.warning,
+        leaveKey: 'Sick',
+      },
+      {
+        id: 'el',
+        code: 'EL',
+        fullName: 'Earned Leave',
+        subText: 'Privilege Quota',
+        available: earnedBal,
+        total: totalEarned,
+        color: theme.success,
+        leaveKey: 'Earned',
+      },
+    ];
+
+    customConfiguredLeaves.forEach((cl, idx) => {
+      const bal = getCustomLeaveBalance(cl.name);
+      const color = CUSTOM_LEAVE_COLORS[idx % CUSTOM_LEAVE_COLORS.length];
+      list.push({
+        id: `custom_${cl.code.toLowerCase()}`,
+        code: cl.code,
+        fullName: cl.name,
+        subText: `${cl.days || 10} Days Quota`,
+        available: bal.balance,
+        total: bal.total,
+        color,
+        leaveKey: cl.name,
+      });
+    });
+
+    list.push({
+      id: 'perm',
+      code: 'PERM',
+      fullName: 'Short Permission',
+      subText: permPeriod === 'year' ? 'Yearly Hours' : 'Monthly Hours',
+      available: permBal,
+      total: totalPermission,
+      color: theme.accent,
+      isPermission: true,
+    });
+
+    return list;
+  }, [casualBal, totalCasual, sickBal, totalSick, earnedBal, totalEarned, permBal, totalPermission, permPeriod, customConfiguredLeaves, theme]);
+
+  const totalPaidDaysAvailable = useMemo(() => {
+    const customDays = customConfiguredLeaves.reduce((sum, cl) => sum + getCustomLeaveBalance(cl.name).balance, 0);
+    return Math.round((casualBal + sickBal + earnedBal + customDays) * 10) / 10;
+  }, [casualBal, sickBal, earnedBal, customConfiguredLeaves]);
+
+  // User storage key for customizable donut leaves
+  const DONUT_STORAGE_KEY = `@swift_donut_leaves_${currentUser?.id || 'default'}`;
+
+  // Load persisted donut visibility preferences
+  useEffect(() => {
+    (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(DONUT_STORAGE_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          if (Array.isArray(parsed) && parsed.length >= 2 && parsed.length <= 4) {
+            const existingIds = leaveCards.map((c) => c.id);
+            const valid = parsed.filter((id) => existingIds.includes(id));
+            if (valid.length >= 2) {
+              setVisibleDonutIds(valid);
+              return;
+            }
+          }
+        }
+      } catch (_e) {}
+      // Default fallback: first 4 cards
+      setVisibleDonutIds(leaveCards.slice(0, 4).map((c) => c.id));
+    })();
+  }, [currentUser?.id, leaveCards.length]);
+
+  // Filter cards to only user-selected visible leaves (min 2, max 4)
+  const displayedDonutCards = useMemo(() => {
+    const filtered = leaveCards.filter((c) => visibleDonutIds.includes(c.id));
+    if (filtered.length >= 2) {
+      return filtered.slice(0, 4);
+    }
+    return leaveCards.slice(0, 4);
+  }, [leaveCards, visibleDonutIds]);
+
+  // Toggle selection for modal checkboxes
+  const toggleCardSelection = (id: string) => {
+    if (tempSelectedIds.includes(id)) {
+      if (tempSelectedIds.length <= 2) {
+        Alert.alert(
+          'Minimum 2 Leaves Required',
+          'You must keep at least 2 leave types visible on your dashboard.'
+        );
+        return;
+      }
+      setTempSelectedIds((prev) => prev.filter((item) => item !== id));
+    } else {
+      if (tempSelectedIds.length >= 4) {
+        Alert.alert(
+          'Maximum 4 Leaves Reached',
+          'You can select up to 4 leave cards to display on your dashboard. Please uncheck another leave first.'
+        );
+        return;
+      }
+      setTempSelectedIds((prev) => [...prev, id]);
+    }
+  };
+
+  const handleSaveCustomizeDonuts = async () => {
+    if (tempSelectedIds.length < 2 || tempSelectedIds.length > 4) {
+      Alert.alert('Selection Error', 'Please select between 2 and 4 leaves to display.');
+      return;
+    }
+    setVisibleDonutIds(tempSelectedIds);
+    setCustomizeModalVisible(false);
+    try {
+      await AsyncStorage.setItem(DONUT_STORAGE_KEY, JSON.stringify(tempSelectedIds));
+    } catch (_e) {}
+  };
+
+  const handleResetCustomizeDonuts = () => {
+    const defaultIds = leaveCards.slice(0, 4).map((c) => c.id);
+    setTempSelectedIds(defaultIds);
+  };
+
+  const selectedLeaveOption = useMemo(() => {
+    return (
+      allLeaveOptions.find((o) => o.key === leaveCategory) ||
+      allLeaveOptions[0]
+    );
+  }, [allLeaveOptions, leaveCategory]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -334,6 +680,78 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
 
+  const toISODate = (d: Date): string => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const parseDateStrToISO = (val: any): string | null => {
+    if (!val) return null;
+    if (val instanceof Date) return toISODate(val);
+    const str = String(val).trim();
+    const isoMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (isoMatch) {
+      return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+    }
+    const monthMap: Record<string, string> = {
+      jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+      jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+      january: '01', february: '02', march: '03', april: '04', june: '06',
+      july: '07', august: '08', september: '09', october: '10', november: '11', december: '12'
+    };
+    const mdyMatch = str.match(/^([a-zA-Z]+)\s+(\d{1,2}),?\s*(\d{4})/);
+    if (mdyMatch) {
+      const mNum = monthMap[mdyMatch[1].toLowerCase()];
+      if (mNum) return `${mdyMatch[3]}-${mNum}-${mdyMatch[2].padStart(2, '0')}`;
+    }
+    const dmyMatch = str.match(/^(\d{1,2})\s+([a-zA-Z]+),?\s*(\d{4})/);
+    if (dmyMatch) {
+      const mNum = monthMap[dmyMatch[2].toLowerCase()];
+      if (mNum) return `${dmyMatch[3]}-${mNum}-${dmyMatch[1].padStart(2, '0')}`;
+    }
+    const parsed = new Date(str);
+    if (!isNaN(parsed.getTime())) {
+      return toISODate(parsed);
+    }
+    return null;
+  };
+
+  const getDatesForRecord = (record: any): string[] => {
+    const dates: string[] = [];
+    const rawStart = record.startDate || record.date || '';
+    const rawEnd = record.endDate || record.startDate || record.date || '';
+
+    let startPart = rawStart;
+    let endPart = rawEnd;
+    if (typeof rawStart === 'string' && rawStart.includes(' - ')) {
+      const parts = rawStart.split(' - ');
+      startPart = parts[0].trim();
+      endPart = parts[1].trim();
+    }
+
+    const sISO = parseDateStrToISO(startPart);
+    const eISO = parseDateStrToISO(endPart) || sISO;
+
+    if (!sISO) return dates;
+    if (!eISO || sISO === eISO) {
+      dates.push(sISO);
+      return dates;
+    }
+
+    const sArr = sISO.split('-').map(Number);
+    const eArr = eISO.split('-').map(Number);
+    const cur = new Date(sArr[0], sArr[1] - 1, sArr[2], 12, 0, 0);
+    const end = new Date(eArr[0], eArr[1] - 1, eArr[2], 12, 0, 0);
+
+    while (cur <= end) {
+      dates.push(toISODate(cur));
+      cur.setDate(cur.getDate() + 1);
+    }
+    return dates;
+  };
+
   // Time Formatting Helpers
   const formatTimeStr = (t: TimeState): string => {
     const hh = String(t.hour).padStart(2, '0');
@@ -343,12 +761,14 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
   // Calculate Difference in Days for Multi-Day Range
   const calculatedDaysCount = useMemo(() => {
+    const num = parseFloat(daysInput);
+    if (!isNaN(num) && num > 0) return num;
     if (leaveDurationType === 'half') return 0.5;
     if (leaveDurationType === 'single') return 1;
     const diffTime = Math.max(0, endDate.getTime() - startDate.getTime());
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
     return diffDays;
-  }, [leaveDurationType, startDate, endDate]);
+  }, [daysInput, leaveDurationType, startDate, endDate]);
 
   // For multi-day requests, also check if days requested exceeds balance
   const requestedUnits = requestType === 'permission'
@@ -384,14 +804,19 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     const selected = new Date(calendarViewDate.getFullYear(), calendarViewDate.getMonth(), day);
     if (calendarTarget === 'start') {
       setStartDate(selected);
-      if (selected.getTime() > endDate.getTime()) {
+      const num = parseFloat(daysInput) || 1;
+      if (num > 1) {
+        setEndDate(new Date(selected.getTime() + (Math.ceil(num) - 1) * 86400000));
+      } else {
         setEndDate(selected);
       }
     } else if (calendarTarget === 'end') {
-      if (selected.getTime() < startDate.getTime()) {
-        setStartDate(selected);
-      }
+      const validStart = selected.getTime() < startDate.getTime() ? selected : startDate;
+      setStartDate(validStart);
       setEndDate(selected);
+      const diff = Math.ceil(Math.max(0, selected.getTime() - validStart.getTime()) / 86400000) + 1;
+      setDaysInput(String(diff));
+      setLeaveDurationType(diff > 1 ? 'range' : 'single');
     } else {
       setPermissionDate(selected);
     }
@@ -478,21 +903,118 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       return;
     }
 
+    // Determine target dates for duplicate/conflict detection
+    const requestedDates: string[] = [];
+    if (requestType === 'leave') {
+      const numDays = parseFloat(daysInput) || calculatedDaysCount || 1;
+      if (leaveDurationType === 'range' && numDays > 1 && endDate >= startDate) {
+        const cur = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate(), 12, 0, 0);
+        const end = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate(), 12, 0, 0);
+        while (cur <= end) {
+          requestedDates.push(toISODate(cur));
+          cur.setDate(cur.getDate() + 1);
+        }
+      } else {
+        requestedDates.push(toISODate(startDate));
+      }
+    } else {
+      requestedDates.push(toISODate(permissionDate));
+    }
+
+    // Check for existing overlapping leaves/permissions for current employee
+    const currentEmpId = currentUser?.id || 'demo-emp-1';
+    const activeUserLeaves = leaves.filter((l) => {
+      const isMyRecord =
+        l.employeeId === currentEmpId ||
+        (currentUser?.empCode && l.employeeId === currentUser.empCode) ||
+        (currentUser?.name && l.employeeName?.trim().toLowerCase() === currentUser.name.trim().toLowerCase());
+      if (!isMyRecord) return false;
+      const st = String(l.status || '').trim().toLowerCase();
+      return st !== 'rejected' && st !== 'cancelled' && st !== 'superseded';
+    });
+
+    for (const dStr of requestedDates) {
+      const conflictsOnDate = activeUserLeaves.filter((l) => getDatesForRecord(l).includes(dStr));
+      const approvedLeaves = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return !isPerm && String(l.status || '').toLowerCase() === 'approved';
+      });
+      const pendingLeaves = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return !isPerm && String(l.status || '').toLowerCase() === 'pending';
+      });
+      const approvedPerms = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return isPerm && String(l.status || '').toLowerCase() === 'approved';
+      });
+      const pendingPerms = conflictsOnDate.filter((l) => {
+        const isPerm = l.type?.toLowerCase().includes('permission') || (l as any).requestType === 'permission';
+        return isPerm && String(l.status || '').toLowerCase() === 'pending';
+      });
+
+      if (requestType === 'leave') {
+        if (approvedLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'You already have an approved leave on this date.');
+          return;
+        }
+        if (pendingLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'You already have a pending leave application on this date awaiting approval.');
+          return;
+        }
+        if (pendingPerms.length > 0) {
+          Alert.alert('Application Rejected', 'Permission request is currently pending for this date. Please cancel or resolve permission request.');
+          return;
+        }
+        if (approvedPerms.length > 0 && leaveDurationType === 'half') {
+          Alert.alert('Application Rejected', 'Permission is already approved for this date.');
+          return;
+        }
+      } else {
+        // requestType === 'permission'
+        if (approvedLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'Leave is already approved for this date. Permission cannot be applied.');
+          return;
+        }
+        if (pendingLeaves.length > 0) {
+          Alert.alert('Application Rejected', 'You already have a pending leave application on this date awaiting approval.');
+          return;
+        }
+        if (approvedPerms.length > 0) {
+          Alert.alert('Application Rejected', 'Permission is already approved for this date.');
+          return;
+        }
+        if (pendingPerms.length > 0) {
+          Alert.alert('Application Rejected', 'Permission request is already pending for this date.');
+          return;
+        }
+      }
+    }
+
     let typeStr = '';
     let datesStr = '';
     let daysStr = '';
 
     if (requestType === 'leave') {
-      typeStr = leaveCategory === 'LOP' ? 'Loss of Pay (LOP) Leave' : `${leaveCategory} Leave`;
-      if (leaveDurationType === 'single') {
-        datesStr = formatDate(startDate);
-        daysStr = '1 Day';
-      } else if (leaveDurationType === 'half') {
+      if (leaveCategory === 'LOP') {
+        typeStr = 'Loss of Pay (LOP) Leave';
+      } else if (['Casual', 'Sick', 'Earned'].includes(leaveCategory)) {
+        typeStr = `${leaveCategory} Leave`;
+      } else {
+        const matched = customConfiguredLeaves.find(
+          (lt: any) => lt.name === leaveCategory || lt.code === leaveCategory
+        );
+        typeStr = matched ? `${matched.name} (${(matched.code || matched.id).toUpperCase()})` : `${leaveCategory} Leave`;
+      }
+      const numDays = parseFloat(daysInput) || calculatedDaysCount || 1;
+      if (numDays === 0.5) {
         datesStr = `${formatDate(startDate)} (${halfDaySession})`;
         daysStr = '0.5 Day';
+      } else if (numDays === 1) {
+        datesStr = formatDate(startDate);
+        daysStr = '1 Day';
       } else {
         datesStr = `${formatDate(startDate)} - ${formatDate(endDate)}`;
-        daysStr = `${calculatedDaysCount} Days`;
+        daysStr = `${numDays} Days`;
       }
     } else {
       const timeWindow = `${formatTimeStr(permStartTime)} - ${formatTimeStr(permEndTime)}`;
@@ -501,7 +1023,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       daysStr = `${permissionSlotDuration} Hr`;
     }
 
-    await applyLeave({
+    const res = await applyLeave({
       type: typeStr,
       startDate: datesStr,
       endDate: datesStr,
@@ -509,6 +1031,14 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       reason: reason.trim(),
       status: 'Pending',
     });
+
+    if (!res?.success) {
+      Alert.alert(
+        'Application Rejected',
+        res?.error || 'Failed to submit application due to a conflicting request.'
+      );
+      return;
+    }
 
     setReason('');
     Alert.alert(
@@ -530,67 +1060,96 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       {/* 1. TOP CARD: Vertical Leave & Permission Balance Bar Chart (Matching Prototype) */}
       <View style={[styles.barChartCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
         <View style={styles.chartHeader}>
-          <View style={{ flex: 1 }}>
+          <View style={{ flex: 1, paddingRight: 6 }}>
             <Text style={[styles.chartHeaderTitle, { color: theme.textPrimary }]}>Leave &amp; Permission Balance</Text>
             <Text style={[styles.chartHeaderSubtitle, { color: theme.textMuted }]}>Yearly Allocation &amp; Available Units</Text>
           </View>
-          <View style={[styles.chartBadge, { backgroundColor: theme.isDark ? 'rgba(56, 189, 248, 0.15)' : '#e0f2fe', borderColor: theme.primary }]}>
-            <Text style={[styles.chartBadgeText, { color: theme.primary }]}>2026 Quota</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <TouchableOpacity
+              onPress={() => {
+                setTempSelectedIds([...visibleDonutIds]);
+                setCustomizeModalVisible(true);
+              }}
+              style={[
+                styles.customizeBtn,
+                {
+                  backgroundColor: theme.isDark ? 'rgba(255, 255, 255, 0.08)' : '#f1f5f9',
+                  borderColor: theme.cardBorder,
+                },
+              ]}
+              activeOpacity={0.7}
+            >
+              <Icon name="edit" size={12} color={theme.primary} />
+              <Text style={[styles.customizeBtnText, { color: theme.primary }]}>Edit</Text>
+            </TouchableOpacity>
+
+            <View style={[styles.chartBadge, { backgroundColor: theme.isDark ? 'rgba(56, 189, 248, 0.15)' : '#e0f2fe', borderColor: theme.primary }]}>
+              <Text style={[styles.chartBadgeText, { color: theme.primary }]}>2026 Quota</Text>
+            </View>
           </View>
         </View>
 
-        {/* 2x2 Grid of Animated Donut Graphs */}
+        {/* Quick Summary Metric Row */}
+        <View
+          style={[
+            styles.chartSummaryBar,
+            {
+              backgroundColor: theme.isDark ? 'rgba(255, 255, 255, 0.04)' : '#f1f5f9',
+              borderColor: theme.cardBorder,
+            },
+          ]}
+        >
+          <View style={styles.summaryStatItem}>
+            <Text style={[styles.summaryStatVal, { color: theme.primary }]}>
+              {totalPaidDaysAvailable}
+            </Text>
+            <Text style={[styles.summaryStatLbl, { color: theme.textMuted }]}>Days Available</Text>
+          </View>
+          <View style={[styles.summaryDivider, { backgroundColor: theme.cardBorder }]} />
+          <View style={styles.summaryStatItem}>
+            <Text style={[styles.summaryStatVal, { color: theme.accent }]}>{permBal}h</Text>
+            <Text style={[styles.summaryStatLbl, { color: theme.textMuted }]}>Short Permission</Text>
+          </View>
+          <View style={[styles.summaryDivider, { backgroundColor: theme.cardBorder }]} />
+          <View style={styles.summaryStatItem}>
+            <Text style={[styles.summaryStatVal, { color: theme.textPrimary }]}>{leaveCards.length - 1}</Text>
+            <Text style={[styles.summaryStatLbl, { color: theme.textMuted }]}>Leave Categories</Text>
+          </View>
+        </View>
+
+        {/* Dynamic Interactive Grid of Animated Donut Graphs (User-Configured 2-4 Cards) */}
         <View style={styles.donutGrid2x2}>
-          {[
-            {
-              id: 'cl',
-              code: 'CL',
-              fullName: 'Casual Leave',
-              subText: 'Annual Quota',
-              available: casualBal,
-              total: totalCasual,
-              color: theme.primary,
-            },
-            {
-              id: 'sl',
-              code: 'SL',
-              fullName: 'Sick Leave',
-              subText: 'Medical Leave',
-              available: sickBal,
-              total: totalSick,
-              color: theme.warning,
-            },
-            {
-              id: 'el',
-              code: 'EL',
-              fullName: 'Earned Leave',
-              subText: 'Privilege Quota',
-              available: earnedBal,
-              total: totalEarned,
-              color: theme.success,
-            },
-            {
-              id: 'perm',
-              code: 'PERM',
-              fullName: 'Short Permission',
-              subText: permPeriod === 'year' ? 'Yearly Hours' : 'Monthly Hours',
-              available: permBal,
-              total: totalPermission,
-              color: theme.accent,
-            },
-          ].map((item) => (
-            <DonutChartItem
-              key={item.id}
-              id={item.id}
-              code={item.code}
-              fullName={item.fullName}
-              subText={item.subText}
-              available={item.available}
-              total={item.total}
-              color={item.color}
-              theme={theme}
-            />
-          ))}
+          {displayedDonutCards.map((item, dIdx) => {
+            const isSelected = item.isPermission
+              ? requestType === 'permission'
+              : requestType === 'leave' && leaveCategory === item.leaveKey;
+
+            return (
+              <DonutChartItem
+                key={`donut-${item.id}-${dIdx}`}
+                id={item.id}
+                code={item.code}
+                fullName={item.fullName}
+                subText={item.subText}
+                available={item.available}
+                total={item.total}
+                color={item.color}
+                theme={theme}
+                isSelected={isSelected}
+                onPress={() => {
+                  if (!isLeaveEligible) return;
+                  if (item.isPermission) {
+                    handleSwitchRequestType('permission');
+                  } else {
+                    handleSwitchRequestType('leave');
+                    if (item.leaveKey) {
+                      setLeaveCategory(item.leaveKey);
+                    }
+                  }
+                }}
+              />
+            );
+          })}
         </View>
       </View>
 
@@ -680,85 +1239,124 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         <Animated.View style={{ opacity: tabFadeAnim }}>
           {requestType === 'leave' ? (
             <View style={{ opacity: isLeaveEligible ? 1 : 0.6 }}>
-              <Text style={[styles.gridSectionLabel, { color: theme.textMuted }]}>Choose Category &amp; Mode</Text>
-              <View style={styles.grid3x2}>
-                {/* Row 1: 4 Leave Categories */}
-                <View style={styles.gridRow}>
-                  {(['Casual', 'Sick', 'Earned', 'LOP'] as const).map((cat) => {
-                    const isSelected = leaveCategory === cat;
-                    const catColor =
-                      cat === 'Casual'
-                        ? theme.primary
-                        : cat === 'Sick'
-                        ? theme.warning
-                        : cat === 'Earned'
-                        ? theme.success
-                        : '#f43f5e';
-                    return (
-                      <TouchableOpacity
-                        key={cat}
-                        style={[
-                          styles.gridChip,
-                          { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
-                          isSelected && { backgroundColor: catColor, borderColor: catColor },
-                        ]}
-                        onPress={() => isLeaveEligible && setLeaveCategory(cat)}
-                        disabled={!isLeaveEligible}
-                        activeOpacity={0.75}
-                      >
-                        <Text
-                          style={[
-                            styles.gridChipText,
-                            { color: theme.textPrimary },
-                            isSelected && { color: '#ffffff', fontWeight: '800' },
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {cat === 'LOP' ? 'LOP' : `${cat} (${cat === 'Casual' ? 'CL' : cat === 'Sick' ? 'SL' : 'EL'})`}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
+              {/* 1. Leave Type Dropdown Field */}
+              <View style={styles.fieldContainer}>
+                <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Leave Type</Text>
+                <TouchableOpacity
+                  style={[
+                    styles.dropdownSelector,
+                    { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
+                  ]}
+                  onPress={() => isLeaveEligible && setLeaveDropdownVisible(true)}
+                  disabled={!isLeaveEligible}
+                  activeOpacity={0.7}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 10 }}>
+                    <View
+                      style={[
+                        styles.leaveTypeDot,
+                        { backgroundColor: selectedLeaveOption.color },
+                      ]}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.dropdownMainText, { color: theme.textPrimary }]} numberOfLines={1}>
+                        {selectedLeaveOption.name} ({selectedLeaveOption.code})
+                      </Text>
+                      <Text style={[styles.dropdownSubText, { color: theme.textMuted }]}>
+                        {selectedLeaveOption.isLOP
+                          ? 'Unpaid · Loss of Pay'
+                          : `${selectedLeaveOption.balance} Day(s) available`}
+                      </Text>
+                    </View>
+                  </View>
+                  <Icon name="chevron-down" size={16} color={theme.textMuted} />
+                </TouchableOpacity>
+              </View>
+
+              {/* 2. Number of Days Typefield */}
+              <View style={styles.fieldContainer}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <Text style={[styles.fieldLabel, { color: theme.textMuted, marginBottom: 0 }]}>Number of Days</Text>
+                  <Text style={[styles.fieldHint, { color: theme.textMuted }]}>
+                    {parseFloat(daysInput) === 0.5 ? 'Half Day' : parseFloat(daysInput) === 1 ? 'Single Day' : `${parseFloat(daysInput) || 1} Days`}
+                  </Text>
                 </View>
 
-                {/* Row 2: 3 Duration Modes */}
-                <View style={styles.gridRow}>
-                  {[
-                    { id: 'single', label: 'Single Day' },
-                    { id: 'half', label: 'Half Day' },
-                    { id: 'range', label: 'Date Range' },
-                  ].map((mode) => {
-                    const isSelected = leaveDurationType === mode.id;
-                    return (
-                      <TouchableOpacity
-                        key={mode.id}
-                        style={[
-                          styles.gridChip,
-                          { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
-                          isSelected && { backgroundColor: theme.card, borderColor: theme.primary, borderWidth: 1.5 },
-                        ]}
-                        onPress={() => isLeaveEligible && setLeaveDurationType(mode.id as any)}
-                        disabled={!isLeaveEligible}
-                        activeOpacity={0.75}
-                      >
-                        <Text
+                <View style={styles.daysInputWrapper}>
+                  <TextInput
+                    style={[
+                      styles.daysInputField,
+                      { backgroundColor: theme.inputBg, color: theme.textPrimary, borderColor: theme.cardBorder },
+                    ]}
+                    keyboardType="decimal-pad"
+                    value={daysInput}
+                    onChangeText={(val) => {
+                      const sanitized = val.replace(/[^0-9.]/g, '');
+                      setDaysInput(sanitized);
+                      const num = parseFloat(sanitized);
+                      if (num === 0.5) {
+                        setLeaveDurationType('half');
+                        setEndDate(startDate);
+                      } else if (num > 1) {
+                        setLeaveDurationType('range');
+                        setEndDate(new Date(startDate.getTime() + (Math.ceil(num) - 1) * 86400000));
+                      } else {
+                        setLeaveDurationType('single');
+                        setEndDate(startDate);
+                      }
+                    }}
+                    placeholder="1"
+                    placeholderTextColor={theme.textMuted}
+                    editable={isLeaveEligible}
+                  />
+
+                  {/* Quick Day Preset Pills */}
+                  <View style={styles.quickDayPills}>
+                    {['0.5', '1', '2', '3'].map((p) => {
+                      const isSelected = daysInput === p;
+                      return (
+                        <TouchableOpacity
+                          key={p}
                           style={[
-                            styles.gridChipText,
-                            { color: theme.textMuted },
-                            isSelected && { color: theme.primary, fontWeight: '800' },
+                            styles.quickDayPill,
+                            { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
+                            isSelected && { backgroundColor: theme.primary, borderColor: theme.primary },
                           ]}
-                          numberOfLines={1}
+                          onPress={() => {
+                            setDaysInput(p);
+                            const num = parseFloat(p);
+                            if (num === 0.5) {
+                              setLeaveDurationType('half');
+                              setEndDate(startDate);
+                            } else if (num > 1) {
+                              setLeaveDurationType('range');
+                              setEndDate(new Date(startDate.getTime() + (Math.ceil(num) - 1) * 86400000));
+                            } else {
+                              setLeaveDurationType('single');
+                              setEndDate(startDate);
+                            }
+                          }}
+                          disabled={!isLeaveEligible}
+                          activeOpacity={0.7}
                         >
-                          {mode.label}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
+                          <Text
+                            style={[
+                              styles.quickDayPillText,
+                              { color: theme.textMuted },
+                              isSelected && { color: '#ffffff', fontWeight: '800' },
+                            ]}
+                          >
+                            {p} {p === '0.5' ? 'Half' : 'd'}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
                 </View>
               </View>
 
-              {/* Half Day Session Selector if Half Day active */}
-              {leaveDurationType === 'half' && (
+              {/* Half Day Session Selector if 0.5 Day */}
+              {parseFloat(daysInput) === 0.5 && (
                 <View style={{ marginBottom: 12 }}>
                   <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Half-Day Timing</Text>
                   <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -782,56 +1380,59 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                 </View>
               )}
 
-              {/* Date Picker Button */}
-              <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
-                {leaveDurationType === 'range' ? 'Select Start & End Dates' : 'Select Leave Date'}
-              </Text>
-              {leaveDurationType === 'range' ? (
-                <View style={styles.datePickerRow}>
+              {/* Date Selection */}
+              <View style={styles.fieldContainer}>
+                <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+                  {parseFloat(daysInput) > 1 ? 'Leave Date Range' : 'Leave Date'}
+                </Text>
+
+                {parseFloat(daysInput) > 1 ? (
+                  <View style={styles.datePickerRow}>
+                    <TouchableOpacity
+                      style={[styles.dateSelectorBtn, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
+                      onPress={() => isLeaveEligible && openCalendar('start')}
+                      disabled={!isLeaveEligible}
+                    >
+                      <Icon name="calendar" size={16} color={theme.primary} />
+                      <View style={{ flex: 1, marginLeft: 8 }}>
+                        <Text style={[styles.datePickerSubtext, { color: theme.textMuted }]}>From</Text>
+                        <Text style={[styles.datePickerMainText, { color: theme.textPrimary }]}>{formatDate(startDate)}</Text>
+                      </View>
+                      <Icon name="chevron-right" size={13} color={theme.textMuted} />
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.dateSelectorBtn, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
+                      onPress={() => isLeaveEligible && openCalendar('end')}
+                      disabled={!isLeaveEligible}
+                    >
+                      <Icon name="calendar" size={16} color={theme.primary} />
+                      <View style={{ flex: 1, marginLeft: 8 }}>
+                        <Text style={[styles.datePickerSubtext, { color: theme.textMuted }]}>To</Text>
+                        <Text style={[styles.datePickerMainText, { color: theme.textPrimary }]}>{formatDate(endDate)}</Text>
+                      </View>
+                      <Icon name="chevron-right" size={13} color={theme.textMuted} />
+                    </TouchableOpacity>
+                  </View>
+                ) : (
                   <TouchableOpacity
-                    style={[styles.dateSelectorBtn, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
+                    style={[styles.dateSelectorBtnSingle, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
                     onPress={() => isLeaveEligible && openCalendar('start')}
                     disabled={!isLeaveEligible}
                   >
-                    <Icon name="calendar" size={16} color={theme.primary} />
-                    <View style={{ flex: 1, marginLeft: 8 }}>
-                      <Text style={[styles.datePickerSubtext, { color: theme.textMuted }]}>From</Text>
+                    <Icon name="calendar" size={18} color={theme.primary} />
+                    <View style={{ flex: 1, marginLeft: 10 }}>
+                      <Text style={[styles.datePickerSubtext, { color: theme.textMuted }]}>
+                        {parseFloat(daysInput) === 0.5 ? `Leave Date (${halfDaySession})` : 'Leave Date (Full Day)'}
+                      </Text>
                       <Text style={[styles.datePickerMainText, { color: theme.textPrimary }]}>{formatDate(startDate)}</Text>
                     </View>
-                    <Icon name="chevron-right" size={13} color={theme.textMuted} />
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.dateSelectorBtn, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
-                    onPress={() => isLeaveEligible && openCalendar('end')}
-                    disabled={!isLeaveEligible}
-                  >
-                    <Icon name="calendar" size={16} color={theme.primary} />
-                    <View style={{ flex: 1, marginLeft: 8 }}>
-                      <Text style={[styles.datePickerSubtext, { color: theme.textMuted }]}>To</Text>
-                      <Text style={[styles.datePickerMainText, { color: theme.textPrimary }]}>{formatDate(endDate)}</Text>
+                    <View style={[styles.changeBadge, { backgroundColor: theme.primary + '18' }]}>
+                      <Text style={[styles.changeBadgeText, { color: theme.primary }]}>Pick Date 📅</Text>
                     </View>
-                    <Icon name="chevron-right" size={13} color={theme.textMuted} />
                   </TouchableOpacity>
-                </View>
-              ) : (
-                <TouchableOpacity
-                  style={[styles.dateSelectorBtnSingle, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
-                  onPress={() => isLeaveEligible && openCalendar('start')}
-                  disabled={!isLeaveEligible}
-                >
-                  <Icon name="calendar" size={18} color={theme.primary} />
-                  <View style={{ flex: 1, marginLeft: 10 }}>
-                    <Text style={[styles.datePickerSubtext, { color: theme.textMuted }]}>
-                      {leaveDurationType === 'half' ? `Leave Date (${halfDaySession})` : 'Leave Date (Full Day)'}
-                    </Text>
-                    <Text style={[styles.datePickerMainText, { color: theme.textPrimary }]}>{formatDate(startDate)}</Text>
-                  </View>
-                  <View style={[styles.changeBadge, { backgroundColor: theme.primary + '18' }]}>
-                    <Text style={[styles.changeBadgeText, { color: theme.primary }]}>Pick Date 📅</Text>
-                  </View>
-                </TouchableOpacity>
-              )}
+                )}
+              </View>
 
               {/* Total Units Summary Pill */}
               <View style={[styles.summaryPill, { backgroundColor: theme.isDark ? 'rgba(255, 255, 255, 0.04)' : theme.inputBg, borderColor: theme.cardBorder }]}>
@@ -839,14 +1440,14 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                 <Text style={[styles.summaryPillText, { color: theme.textPrimary }]}>
                   {leaveCategory === 'LOP' ? (
                     <>
-                      Category: <Text style={{ fontWeight: '800', color: '#f43f5e' }}>Loss of Pay (LOP · Unpaid)</Text> · Requested: <Text style={{ fontWeight: '800', color: theme.textPrimary }}>{calculatedDaysCount} Day(s)</Text>
+                      Category: <Text style={{ fontWeight: '800', color: '#f43f5e' }}>Loss of Pay (LOP · Unpaid)</Text> · Requested: <Text style={{ fontWeight: '800', color: theme.textPrimary }}>{parseFloat(daysInput) || 1} Day(s)</Text>
                     </>
                   ) : (
                     <>
-                      Requested: <Text style={{ fontWeight: '800', color: theme.primary }}>{calculatedDaysCount} Day(s)</Text>
+                      Requested: <Text style={{ fontWeight: '800', color: theme.primary }}>{parseFloat(daysInput) || 1} Day(s)</Text>
                     </>
                   )}
-                  {leaveDurationType === 'range' && ` (${formatShortDate(startDate)} – ${formatShortDate(endDate)})`}
+                  {parseFloat(daysInput) > 1 && ` (${formatShortDate(startDate)} – ${formatShortDate(endDate)})`}
                 </Text>
               </View>
             </View>
@@ -1223,6 +1824,231 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             );
           })
       )}
+
+      {/* LEAVE TYPE DROPDOWN MODAL */}
+      <Modal
+        visible={leaveDropdownVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setLeaveDropdownVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setLeaveDropdownVisible(false)}
+        >
+          <View
+            style={[
+              styles.dropdownModalContent,
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+          >
+            <View style={styles.dropdownModalHeader}>
+              <View>
+                <Text style={[styles.dropdownModalTitle, { color: theme.textPrimary }]}>Select Leave Type</Text>
+                <Text style={[styles.dropdownModalSubtitle, { color: theme.textMuted }]}>
+                  Choose the category for your request
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setLeaveDropdownVisible(false)}
+                style={[styles.modalCloseCircle, { backgroundColor: theme.inputBg }]}
+              >
+                <Icon name="cross" size={16} color={theme.textMuted} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={{ maxHeight: 380 }} contentContainerStyle={{ paddingVertical: 6 }}>
+              {allLeaveOptions.map((opt, oIdx) => {
+                const isSelected = leaveCategory === opt.key;
+                return (
+                  <TouchableOpacity
+                    key={`opt-${opt.key}-${oIdx}`}
+                    style={[
+                      styles.dropdownOptionItem,
+                      { borderColor: theme.cardBorder },
+                      isSelected && { backgroundColor: theme.inputBg },
+                    ]}
+                    onPress={() => {
+                      setLeaveCategory(opt.key);
+                      setLeaveDropdownVisible(false);
+                    }}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.leaveTypeDotLarge, { backgroundColor: opt.color }]} />
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={[styles.dropdownOptionTitle, { color: theme.textPrimary, fontWeight: isSelected ? '800' : '600' }]}>
+                          {opt.name}
+                        </Text>
+                        <View style={[styles.codeBadge, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}>
+                          <Text style={[styles.codeBadgeText, { color: theme.textMuted }]}>{opt.code}</Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.dropdownOptionSubtitle, { color: opt.isLOP ? '#f43f5e' : theme.textMuted }]}>
+                        {opt.isLOP
+                          ? 'Loss of Pay · Unpaid'
+                          : `${opt.balance} Day(s) remaining of ${opt.total}`}
+                      </Text>
+                    </View>
+                    {isSelected && (
+                      <View style={[styles.checkCircle, { backgroundColor: theme.primary }]}>
+                        <Icon name="check" size={12} color="#ffffff" />
+                      </View>
+                    )}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* CUSTOMIZE LEAVE CARDS MODAL (MIN 2, MAX 4) */}
+      <Modal
+        visible={customizeModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCustomizeModalVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setCustomizeModalVisible(false)}
+        >
+          <View
+            style={[
+              styles.dropdownModalContent,
+              { backgroundColor: theme.card, borderColor: theme.cardBorder },
+            ]}
+            onStartShouldSetResponder={() => true}
+          >
+            <View style={styles.dropdownModalHeader}>
+              <View style={{ flex: 1, paddingRight: 8 }}>
+                <Text style={[styles.dropdownModalTitle, { color: theme.textPrimary }]}>Customize Donut Cards</Text>
+                <Text style={[styles.dropdownModalSubtitle, { color: theme.textMuted }]}>
+                  Choose which 2 to 4 leaves to display on your dashboard.
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setCustomizeModalVisible(false)}
+                style={[styles.modalCloseCircle, { backgroundColor: theme.inputBg }]}
+              >
+                <Icon name="cross" size={16} color={theme.textMuted} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Selection Counter Bar */}
+            <View
+              style={[
+                styles.customizeCounterBar,
+                {
+                  backgroundColor:
+                    tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                      ? (theme.isDark ? theme.primary + '20' : theme.primary + '14')
+                      : (theme.isDark ? theme.danger + '20' : theme.danger + '14'),
+                  borderColor:
+                    tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                      ? theme.primary
+                      : theme.danger,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.customizeCounterText,
+                  {
+                    color:
+                      tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                        ? theme.primary
+                        : theme.danger,
+                  },
+                ]}
+              >
+                {tempSelectedIds.length} of 4 Selected (Min 2 · Max 4)
+              </Text>
+            </View>
+
+            <ScrollView style={{ maxHeight: 380 }} contentContainerStyle={{ paddingVertical: 6 }}>
+              {leaveCards.map((card, cIdx) => {
+                const isChecked = tempSelectedIds.includes(card.id);
+                const isLimitReached = !isChecked && tempSelectedIds.length >= 4;
+
+                return (
+                  <TouchableOpacity
+                    key={`card-${card.id}-${cIdx}`}
+                    style={[
+                      styles.dropdownOptionItem,
+                      { borderColor: theme.cardBorder },
+                      isChecked && { backgroundColor: theme.isDark ? 'rgba(255,255,255,0.04)' : '#f8fafc' },
+                      isLimitReached && { opacity: 0.5 },
+                    ]}
+                    onPress={() => toggleCardSelection(card.id)}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.donutCodeBadge, { backgroundColor: card.color + '22' }]}>
+                      <Text style={[styles.donutCodeText, { color: card.color }]}>{card.code}</Text>
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Text
+                        style={[
+                          styles.dropdownOptionTitle,
+                          { color: theme.textPrimary, fontWeight: isChecked ? '800' : '600' },
+                        ]}
+                      >
+                        {card.fullName}
+                      </Text>
+                      <Text style={[styles.dropdownOptionSubtitle, { color: theme.textMuted }]}>
+                        {card.available} / {card.total} {card.isPermission ? 'Hours' : 'Days'} Available · {card.subText}
+                      </Text>
+                    </View>
+
+                    {/* Custom Checkbox */}
+                    <View
+                      style={[
+                        styles.checkboxSquare,
+                        { borderColor: isChecked ? card.color : theme.cardBorder },
+                        isChecked && { backgroundColor: card.color },
+                      ]}
+                    >
+                      {isChecked && <Icon name="check" size={13} color="#ffffff" />}
+                    </View>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            {/* Modal Footer Actions */}
+            <View style={styles.customizeModalFooter}>
+              <TouchableOpacity
+                onPress={handleResetCustomizeDonuts}
+                style={[styles.customizeResetBtn, { borderColor: theme.cardBorder }]}
+                activeOpacity={0.7}
+              >
+                <Text style={[styles.customizeResetBtnText, { color: theme.textMuted }]}>Reset Default</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={handleSaveCustomizeDonuts}
+                disabled={tempSelectedIds.length < 2 || tempSelectedIds.length > 4}
+                style={[
+                  styles.customizeSaveBtn,
+                  {
+                    backgroundColor:
+                      tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4
+                        ? theme.primary
+                        : theme.inputBg,
+                    opacity: tempSelectedIds.length >= 2 && tempSelectedIds.length <= 4 ? 1 : 0.6,
+                  },
+                ]}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.customizeSaveBtnText}>Save & Apply</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
 
       {/* 1. INTERACTIVE CALENDAR MODAL */}
       <Modal visible={calendarVisible} transparent animationType="fade">
@@ -1713,29 +2539,107 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.2,
   },
-  // 2x2 Donut Grid Styles (Clean & Bold)
+  customizeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  customizeBtnText: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.1,
+  },
+  // Donut Grid & Interactive Card Styles (Clean, Adaptive & Modern)
+  chartSummaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    marginBottom: 14,
+  },
+  summaryStatItem: {
+    alignItems: 'center',
+    flex: 1,
+  },
+  summaryStatVal: {
+    fontSize: 16,
+    fontWeight: '900',
+    letterSpacing: -0.3,
+  },
+  summaryStatLbl: {
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  summaryDivider: {
+    width: 1,
+    height: 24,
+  },
   donutGrid2x2: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    rowGap: 18,
-    columnGap: 12,
+    rowGap: 12,
+    columnGap: 10,
     justifyContent: 'space-between',
     paddingVertical: 4,
   },
   donutCard: {
-    width: '47.5%',
+    width: '48%',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 6,
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    borderRadius: 18,
+    position: 'relative',
+    marginVertical: 2,
+  },
+  donutCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
     paddingHorizontal: 4,
+    marginBottom: 6,
+  },
+  donutCodeBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  donutCodeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  donutSelectedPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  donutSelectedText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#ffffff',
+  },
+  donutTapHint: {
+    fontSize: 9.5,
+    fontWeight: '600',
+    opacity: 0.7,
   },
   donutRingWrapper: {
-    width: 96,
-    height: 96,
+    width: 88,
+    height: 88,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
-    marginBottom: 8,
+    marginBottom: 6,
   },
   donutCenterOverlay: {
     position: 'absolute',
@@ -1747,7 +2651,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   donutCenterCount: {
-    fontSize: 15.5,
+    fontSize: 14.5,
     fontWeight: '900',
     letterSpacing: -0.3,
   },
@@ -1757,7 +2661,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   donutLeaveName: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '800',
     textAlign: 'center',
     letterSpacing: -0.1,
@@ -1814,6 +2718,195 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '600',
   },
+  fieldContainer: {
+    marginBottom: 14,
+  },
+  fieldHint: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  dropdownSelector: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  leaveTypeDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  leaveTypeDotLarge: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+  },
+  dropdownMainText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  dropdownSubText: {
+    fontSize: 11,
+    marginTop: 2,
+    fontWeight: '500',
+  },
+  daysInputWrapper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  daysInputField: {
+    width: 86,
+    height: 46,
+    borderRadius: 12,
+    borderWidth: 1,
+    fontSize: 16,
+    fontWeight: '800',
+    textAlign: 'center',
+    paddingHorizontal: 8,
+  },
+  quickDayPills: {
+    flexDirection: 'row',
+    gap: 6,
+    flex: 1,
+  },
+  quickDayPill: {
+    flex: 1,
+    height: 46,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  quickDayPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  dropdownModalContent: {
+    width: '100%',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderWidth: 1,
+    paddingTop: 16,
+    paddingBottom: 28,
+    paddingHorizontal: 18,
+    maxHeight: '80%',
+  },
+  dropdownModalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(150, 150, 150, 0.15)',
+    marginBottom: 6,
+  },
+  dropdownModalTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  dropdownModalSubtitle: {
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  modalCloseCircle: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dropdownOptionItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 13,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    marginVertical: 3,
+  },
+  dropdownOptionTitle: {
+    fontSize: 13.5,
+  },
+  dropdownOptionSubtitle: {
+    fontSize: 11,
+    marginTop: 2,
+  },
+  codeBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  codeBadgeText: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    fontFamily: 'monospace',
+  },
+  checkCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeCounterBar: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeCounterText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    letterSpacing: 0.1,
+  },
+  checkboxSquare: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeModalFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(150, 150, 150, 0.15)',
+    marginTop: 6,
+  },
+  customizeResetBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeResetBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  customizeSaveBtn: {
+    flex: 1.5,
+    paddingVertical: 12,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customizeSaveBtnText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#ffffff',
+  },
   gridSectionLabel: {
     fontSize: 12,
     fontWeight: '700',
@@ -1826,9 +2919,11 @@ const styles = StyleSheet.create({
   gridRow: {
     flexDirection: 'row',
     gap: 8,
+    flexWrap: 'wrap',
   },
   gridChip: {
     flex: 1,
+    minWidth: '22%',
     paddingVertical: 11,
     paddingHorizontal: 6,
     borderRadius: 12,

@@ -24,6 +24,7 @@ import { Icon } from '../components/Icon';
 import { FaceRegistrationModal } from '../components/FaceRegistrationModal';
 import { useAppContext } from '../context/AppContext';
 import { verifyOfficeWifiBSSID } from '../services/api';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 const GOOGLE_MAPS_API_KEY = "AIzaSyAs3nkKoCsndZiXeV6oh0PvRLL7FpMiZ4k";
@@ -177,17 +178,24 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const todayRoster = (roster || []).find(
-    (r: any) => r.employeeId === currentUser?.id && r.date === todayStr
+    (r: any) =>
+      (r.employeeId === currentUser?.id ||
+        (currentUser?.empCode && (r.empCode === currentUser.empCode || r.employeeId === currentUser.empCode)) ||
+        (currentUser?.name && r.employeeName === currentUser.name)) &&
+      r.date === todayStr
   );
 
-  const shiftList = companyConfig?.shifts || [];
-  const effectiveShiftId = todayRoster ? todayRoster.shiftId : currentUser?.shiftId;
-  const assignedShift = shiftList.find((s: any) => s.id === effectiveShiftId) || shiftList[0] || { start: '09:00', end: '18:00', name: 'General Shift 4.30' };
-  const shiftStartStr = todayRoster?.shiftStart || assignedShift.start || '09:00';
-  const graceTimeSetting = todayRoster?.graceTime || currentUser?.graceTime || assignedShift.graceTime || '15';
-  const afternoonGraceSetting = todayRoster?.afternoonGraceTime || currentUser?.afternoonGraceTime || assignedShift.afternoonGraceTime || '15';
-  const allowHalfDayLogin = (todayRoster?.allowHalfDayLogin ?? currentUser?.allowHalfDayLogin ?? assignedShift.allowHalfDayLogin) !== false;
-  const halfDayLoginTimeStr = todayRoster?.halfDayLoginTime || currentUser?.halfDayLoginTime || assignedShift.halfDayLoginTime || '12:00';
+  const resolvedShift = useMemo(
+    () => resolveEmployeeShift(currentUser, companyConfig, roster),
+    [currentUser, companyConfig, roster]
+  );
+  const assignedShift = resolvedShift;
+  const shiftStartStr = resolvedShift.start;
+  const shiftEndStr = resolvedShift.end;
+  const graceTimeSetting = resolvedShift.graceTime;
+  const afternoonGraceSetting = resolvedShift.afternoonGraceTime;
+  const allowHalfDayLogin = resolvedShift.allowHalfDayLogin;
+  const halfDayLoginTimeStr = resolvedShift.halfDayLoginTime;
 
   const isRosterWeeklyOff = useMemo(() => {
     if (todayRoster) {
@@ -221,29 +229,79 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       };
     }
 
+    const isRestDayAttendanceAllowed = Boolean(
+      currentUser?.allowRestDayWorkAttendance ||
+      currentUser?.attendanceProfile?.allowRestDayWorkAttendance
+    );
+
     if (isRosterWeeklyOff) {
+      if (!isRestDayAttendanceAllowed) {
+        return {
+          isAllowed: false,
+          reason: 'roster_weekoff_restricted',
+          message: 'Today is assigned as Weekly Off in the Swift Roster. Attendance punch-in is restricted as per policy.',
+          isAfternoonSession: false,
+          unlocksAt: undefined,
+          isWeeklyOff: true,
+          isRestDayWorkAllowed: false,
+        };
+      } else {
+        return {
+          isAllowed: true,
+          reason: 'rest_day_work_allowed',
+          message: 'Weekly Off Active — Rest Day Attendance is enabled by administrator.',
+          isAfternoonSession: false,
+          isLate: false,
+          lateMins: 0,
+          unlocksAt: undefined,
+          isWeeklyOff: false,
+          isRestDayWorkAllowed: true,
+        };
+      }
+    }
+
+    if (resolvedShift.isFlexibleGrace) {
       return {
-        isAllowed: false,
-        reason: 'roster_weekoff_restricted',
-        message: 'Today is assigned as Weekly Off in the Swift Roster. Attendance punch-in is restricted as per policy.',
+        isAllowed: true,
+        reason: 'flexible_grace',
+        message: `${resolvedShift.name} Shift Active (Flexible Grace). Check-in enabled.`,
         isAfternoonSession: false,
+        isLate: false,
+        lateMins: 0,
         unlocksAt: undefined,
-        isWeeklyOff: true,
+        isWeeklyOff: false,
       };
     }
 
     const now = new Date();
     const currentMins = now.getHours() * 60 + now.getMinutes();
 
-    const [startH, startM] = shiftStartStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const shiftStartMins = startH * 60 + startM;
+    const parseTimeStrToMinutes = (s?: string): number => {
+      if (!s) return -1;
+      let cleaned = s.trim().replace(/[\u202F\u00A0]/g, ' ').toLowerCase();
+      if (cleaned.includes('t')) {
+        const part = cleaned.split('t')[1];
+        if (part) cleaned = part.split('.')[0].replace('z', '').trim();
+      }
+      const match = cleaned.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i);
+      if (!match) return -1;
+      let h = parseInt(match[1], 10);
+      const m = parseInt(match[2], 10);
+      const meridiem = match[3]?.toLowerCase();
+      if (meridiem === 'pm' && h < 12) h += 12;
+      if (meridiem === 'am' && h === 12) h = 0;
+      return h * 60 + m;
+    };
+
+    const parsedStart = parseTimeStrToMinutes(shiftStartStr);
+    const shiftStartMins = parsedStart >= 0 ? parsedStart : 540;
 
     const isMorningFlexible = graceTimeSetting === 'always';
     const morningGraceMins = parseInt(graceTimeSetting, 10) || 15;
     const morningCutoffMins = shiftStartMins + morningGraceMins;
 
-    const [halfH, halfM] = halfDayLoginTimeStr.split(':').map((x: string) => parseInt(x, 10) || 0);
-    const halfDayMins = halfH * 60 + halfM;
+    const parsedHalf = parseTimeStrToMinutes(halfDayLoginTimeStr);
+    const halfDayMins = parsedHalf >= 0 ? parsedHalf : 720;
 
     const isAfternoonFlexible = afternoonGraceSetting === 'always';
     const afternoonGraceMins = parseInt(afternoonGraceSetting, 10) || 15;
@@ -257,8 +315,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
           isAllowed: true,
           reason: 'morning_grace_valid',
           message: isMorningFlexible
-            ? 'Morning Punch Active (Flexible Grace - No cutoff).'
-            : `Morning Punch Active (${minsRemaining}m grace left before ${cutoffFormatted}).`,
+            ? `${resolvedShift.name} Shift Active (Flexible Grace - No cutoff).`
+            : `${resolvedShift.name} Shift Active (${minsRemaining}m grace left before ${cutoffFormatted}).`,
           isAfternoonSession: false,
           isLate: false,
           lateMins: 0,
@@ -311,6 +369,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   }, [
     isClockedIn,
     isRosterWeeklyOff,
+    resolvedShift,
     shiftStartStr,
     graceTimeSetting,
     afternoonGraceSetting,
@@ -980,17 +1039,25 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   // Dynamic leave balances from backend settings & approved leave records
   const dynamicLeaveRows = useMemo(() => {
     const rows = configuredLeaveTypes.map((lt: any) => {
-      const opening = typeof lt.days === 'number' ? lt.days : (parseFloat(lt.days) || 0);
-      const credit = typeof lt.credit === 'number' ? lt.credit : 0;
+      const isLop = (lt.id || '').toLowerCase() === 'lop' || (lt.name || '').toLowerCase().includes('loss') || (lt.name || '').toLowerCase().includes('lop');
+      const code = String(lt.code || lt.id).toUpperCase();
+      const codeAlias = code === 'CL' ? 'CL' : code === 'SL' ? 'SL' : code === 'EL' ? 'EL' : (lt.name?.toLowerCase().includes('casual') ? 'CL' : lt.name?.toLowerCase().includes('sick') ? 'SL' : lt.name?.toLowerCase().includes('earned') ? 'EL' : code);
+      const customBal = currentUser?.leaveBalances?.[codeAlias] !== undefined ? Number(currentUser.leaveBalances[codeAlias]) : undefined;
+      const defaultOpening = isLop ? 0 : (typeof lt.days === 'number' ? lt.days : (parseFloat(lt.days) || 0));
+      const credit = isLop ? 0 : (typeof lt.credit === 'number' ? lt.credit : 0);
       const used = userApprovedLeaves
         .filter((l: any) => {
           const lType = (l.type || '').toLowerCase();
+          if (isLop) {
+            return lType.includes('loss') || lType.includes('lop');
+          }
           const targetName = (lt.name || '').toLowerCase();
           const targetId = (lt.id || '').toLowerCase();
           return lType.includes(targetName) || lType === targetId;
         })
         .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
-      const balance = Math.max(0, opening + credit - used);
+      const opening = isLop ? 0 : (customBal !== undefined ? Math.max(customBal + used, defaultOpening) : defaultOpening);
+      const balance = isLop ? 0 : (customBal !== undefined ? Math.max(0, customBal) : Math.max(0, opening + credit - used));
       return {
         id: lt.id,
         name: lt.name,
@@ -1001,11 +1068,11 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       };
     });
 
-    const usedLOP = userApprovedLeaves
-      .filter((l: any) => (l.type || '').toLowerCase().includes('loss') || (l.type || '').toLowerCase().includes('lop'))
-      .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
-
-    if (usedLOP > 0 || !rows.some((r) => r.name.toLowerCase().includes('loss'))) {
+    const hasLop = rows.some((r) => (r.id || '').toLowerCase() === 'lop' || r.name.toLowerCase().includes('loss') || r.name.toLowerCase().includes('lop'));
+    if (!hasLop) {
+      const usedLOP = userApprovedLeaves
+        .filter((l: any) => (l.type || '').toLowerCase().includes('loss') || (l.type || '').toLowerCase().includes('lop'))
+        .reduce((sum: number, l: any) => sum + (parseFloat(l.days) || 1), 0);
       rows.push({
         id: 'lop',
         name: 'Loss of Pay (LOP)',
@@ -1017,7 +1084,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     }
 
     return rows;
-  }, [configuredLeaveTypes, userApprovedLeaves]);
+  }, [configuredLeaveTypes, userApprovedLeaves, currentUser?.leaveBalances]);
 
   // Dynamic Permission Types from company settings (backend config)
   const configuredPermissionTypes = useMemo(() => {
@@ -1092,7 +1159,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     if (!applyModalType) return;
     setApplyLoading(true);
     try {
-      const ok = await applyLeave({
+      const res = await applyLeave({
         type: applyModalType === 'leave' ? applyForm.category : 'Permission',
         startDate: applyModalType === 'permission' ? applyForm.permDate : applyForm.startDate,
         endDate: applyModalType === 'permission' ? applyForm.permDate : applyForm.endDate,
@@ -1100,15 +1167,15 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
         reason: applyForm.reason || 'Requested from Attendance Calendar',
         status: 'Pending',
       });
-      if (ok) {
+      if (res.success) {
         Alert.alert('Submitted', 'Request submitted for approval.');
         setApplyModalType(null);
         refreshData();
       } else {
-        Alert.alert('Failed', 'Submission failed.');
+        Alert.alert('Application Rejected', res.error || 'Submission failed.');
       }
     } catch (err: any) {
-      Alert.alert('Error', err?.message);
+      Alert.alert('Error', err?.message || 'Submission error');
     } finally {
       setApplyLoading(false);
     }
@@ -1140,6 +1207,59 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
             </View>
 
             <View style={[styles.scannerCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+              {/* Shift Detail Pill */}
+              <View
+                style={[
+                  styles.shiftInfoCard,
+                  {
+                    backgroundColor: theme.isDark ? '#0f172a' : '#f0fdf4',
+                    borderColor: theme.isDark ? '#1e293b' : '#bbf7d0',
+                  },
+                ]}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                    <View style={[styles.shiftIconBox, { backgroundColor: theme.isDark ? '#14532d50' : '#dcfce7' }]}>
+                      <Icon name="clock" size={17} color="#16a34a" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={[styles.shiftCardTitle, { color: theme.textPrimary }]}>
+                          {resolvedShift.name} Shift
+                        </Text>
+                        {resolvedShift.isFromRoster && (
+                          <View style={styles.rosterBadge}>
+                            <Text style={styles.rosterBadgeText}>ROSTER</Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text style={[styles.shiftCardTimings, { color: theme.textMuted }]}>
+                        Timings: {resolvedShift.start} – {resolvedShift.end}
+                      </Text>
+                    </View>
+                  </View>
+                  <View
+                    style={[
+                      styles.shiftGraceBadge,
+                      {
+                        backgroundColor: resolvedShift.isFlexibleGrace
+                          ? (theme.isDark ? '#16653440' : '#dcfce7')
+                          : (theme.isDark ? '#1e293b' : '#f1f5f9'),
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.shiftGraceText,
+                        { color: resolvedShift.isFlexibleGrace ? '#16a34a' : theme.textMuted },
+                      ]}
+                    >
+                      {resolvedShift.isFlexibleGrace ? 'Flexible Grace' : `Grace: ${resolvedShift.graceTime}m`}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+
               {punctualityStatus.isWeeklyOff && (
                 <View
                   style={{
@@ -1172,6 +1292,44 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                     </Text>
                     <Text style={{ fontSize: 11, color: '#b45309', marginTop: 2, lineHeight: 16 }}>
                       Today is assigned as your Weekly Off in the Swift Roster. Attendance punch-in is restricted as per company policy.
+                    </Text>
+                  </View>
+                </View>
+              )}
+
+              {/* Rest Day Work Enabled Banner */}
+              {punctualityStatus.isRestDayWorkAllowed && !isClockedIn && (
+                <View
+                  style={{
+                    backgroundColor: theme.isDark ? 'rgba(16, 185, 129, 0.15)' : '#ecfdf5',
+                    borderColor: '#10b981',
+                    borderWidth: 1,
+                    borderRadius: 14,
+                    padding: 14,
+                    marginBottom: 14,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 12,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 38,
+                      height: 38,
+                      borderRadius: 19,
+                      backgroundColor: theme.isDark ? 'rgba(16, 185, 129, 0.25)' : '#d1fae5',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon name="check" size={20} color="#059669" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: theme.isDark ? '#34d399' : '#065f46' }}>
+                      Weekly Off • Rest Day Work Enabled
+                    </Text>
+                    <Text style={{ fontSize: 11, color: theme.isDark ? '#6ee7b7' : '#047857', marginTop: 2, lineHeight: 16 }}>
+                      Today is your scheduled Weekly Off. Your administrator has authorized you to mark attendance for Rest Day Work.
                     </Text>
                   </View>
                 </View>
@@ -1276,6 +1434,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                   <Text style={[styles.scannerStatusText, { color: theme.textMuted }]}>
                     {isClockedIn
                       ? '🟢 Shift active. Punch out.'
+                      : punctualityStatus.isRestDayWorkAllowed
+                      ? '🟢 Weekly Off • Rest Day Attendance Enabled. Biometric punch active.'
                       : punctualityStatus.isWeeklyOff
                       ? '🏖️ Swift Roster: Today is Weekly Off (Check-in restricted).'
                       : punctualityStatus.isLate
@@ -1321,6 +1481,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                     ? 'Check-In Restricted (Weekly Off)'
                     : isClockedIn
                     ? 'Verify Face to Punch Out'
+                    : punctualityStatus.isRestDayWorkAllowed
+                    ? 'Verify Face to Punch In (Rest Day Work)'
                     : punctualityStatus.isLate
                     ? `Verify Face to Punch In (Late • ${punctualityStatus.lateMins}m)`
                     : punctualityStatus.isAfternoonSession
@@ -1352,6 +1514,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                     <Text style={[styles.actionBtnText, { color: theme.primary }]}>
                       {isClockedIn
                         ? 'Verify via Office Wi-Fi to Punch Out'
+                        : punctualityStatus.isRestDayWorkAllowed
+                        ? 'Verify via Office Wi-Fi to Punch In (Rest Day Work)'
                         : 'Verify via Office Wi-Fi to Punch In'}
                     </Text>
                   </>
@@ -1590,7 +1754,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <Text style={[styles.tableHeaderCell, { flex: 1 }]}>Balance</Text>
               </View>
               {dynamicLeaveRows.map((row, rIdx) => (
-                <View key={row.id || rIdx} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
+                <View key={`leave-row-${row.id || 'row'}-${rIdx}`} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
                   <Text style={[styles.tableDataCell, { flex: 2, textAlign: 'left', fontWeight: '700' }]}>{row.name}</Text>
                   <Text style={[styles.tableDataCell, { flex: 1 }]}>{row.opening}</Text>
                   <Text style={[styles.tableDataCell, { flex: 1 }]}>{row.credit}</Text>
@@ -1610,7 +1774,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <Text style={[styles.tableHeaderCell, { flex: 1.2 }]}>Balance</Text>
               </View>
               {dynamicPermissionRows.map((row, rIdx) => (
-                <View key={row.id || rIdx} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
+                <View key={`perm-row-${row.id || 'row'}-${rIdx}`} style={[styles.tableDataRow, rIdx % 2 === 1 && { backgroundColor: theme.inputBg }]}>
                   <Text style={[styles.tableDataCell, { flex: 2, textAlign: 'left', fontWeight: '700' }]}>{row.name}</Text>
                   <Text style={[styles.tableDataCell, { flex: 1.2 }]}>{row.maxHours}h ({row.maxRequests} req)</Text>
                   <Text style={[styles.tableDataCell, { flex: 1, color: row.usedHours > 0 ? '#ef4444' : theme.textMuted }]}>{row.usedHours}h ({row.usedRequests})</Text>
@@ -1829,9 +1993,9 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <>
                   <Text style={[styles.formLabel, { color: theme.textPrimary }]}>Leave Category</Text>
                   <View style={styles.categoryPillsRow}>
-                    {configuredLeaveTypes.map((lt: any) => (
+                    {configuredLeaveTypes.map((lt: any, ltIdx: number) => (
                       <TouchableOpacity
-                        key={lt.id || lt.name}
+                        key={`cat-${lt.id || lt.name || 'cat'}-${ltIdx}`}
                         style={[
                           styles.catPill,
                           { backgroundColor: theme.inputBg },
@@ -2134,6 +2298,51 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 20,
     borderWidth: 1,
+  },
+  shiftInfoCard: {
+    width: '100%',
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 12,
+    marginBottom: 14,
+  },
+  shiftIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  shiftCardTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  shiftCardTimings: {
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  rosterBadge: {
+    backgroundColor: '#0284c720',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+    borderWidth: 0.5,
+    borderColor: '#0284c750',
+  },
+  rosterBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#0284c7',
+  },
+  shiftGraceBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  shiftGraceText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   cameraBox: {
     width: '100%',

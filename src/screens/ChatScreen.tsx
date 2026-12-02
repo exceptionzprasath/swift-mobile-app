@@ -95,13 +95,17 @@ export function ChatScreen({ theme }: ChatScreenProps) {
     .filter((l: any) => l.type?.toLowerCase().includes('paid') || l.type?.toLowerCase().includes('annual') || l.type?.toLowerCase().includes('earned'))
     .reduce((s: number, l: any) => s + (parseFloat(l.days) || 1), 0);
 
+  const customCL = currentUser?.leaveBalances?.CL !== undefined ? Number(currentUser.leaveBalances.CL) : null;
+  const customSL = currentUser?.leaveBalances?.SL !== undefined ? Number(currentUser.leaveBalances.SL) : null;
+  const customPL = currentUser?.leaveBalances?.EL !== undefined ? Number(currentUser.leaveBalances.EL) : null;
+
   const totalCL = companyConfig?.leaveQuota?.casual || 12;
   const totalSL = companyConfig?.leaveQuota?.sick || 8;
   const totalPL = companyConfig?.leaveQuota?.paid || 18;
 
-  const remainingCL = Math.max(0, totalCL - usedCL);
-  const remainingSL = Math.max(0, totalSL - usedSL);
-  const remainingPL = Math.max(0, totalPL - usedPL);
+  const remainingCL = customCL !== null ? Math.max(0, customCL) : Math.max(0, totalCL - usedCL);
+  const remainingSL = customSL !== null ? Math.max(0, customSL) : Math.max(0, totalSL - usedSL);
+  const remainingPL = customPL !== null ? Math.max(0, customPL) : Math.max(0, totalPL - usedPL);
 
   const todayStr = new Date().toISOString().split('T')[0];
   const upcomingHols = (holidays || []).filter((h: any) => h.date >= todayStr);

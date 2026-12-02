@@ -17,6 +17,7 @@ import { Icon, IconName } from '../components/Icon';
 import { FaceRegistrationModal } from '../components/FaceRegistrationModal';
 import { HomeHeroBannerCarousel } from '../components/HomeHeroBannerCarousel';
 import { useAppContext } from '../context/AppContext';
+import { resolveEmployeeShift } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 const GREETING_CARD_WIDTH = width - 32;
@@ -53,6 +54,10 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
     setRefreshing(false);
   }, [refreshData]);
 
+  useEffect(() => {
+    refreshData();
+  }, [refreshData]);
+
   // Dynamic real-time monthly KPIs calculated from AppContext
   const currentMonthStr = new Date().toISOString().slice(0, 7);
   const userAttendance = attendance.filter(
@@ -81,6 +86,11 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
     (r: any) => (r.employeeId === currentUser?.id || r.empCode === currentUser?.empCode) && r.date === todayStr
   );
 
+  const resolvedShift = useMemo(
+    () => resolveEmployeeShift(currentUser, companyConfig, roster),
+    [currentUser, companyConfig, roster]
+  );
+
   const isRosterWeeklyOff = useMemo(() => {
     if (todayRoster) {
       const shiftIdLow = (todayRoster.shiftId || '').toLowerCase();
@@ -100,6 +110,11 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
     }
     return false;
   }, [todayRoster, currentUser, companyConfig]);
+
+  const isRestDayAttendanceAllowed = Boolean(
+    currentUser?.allowRestDayWorkAttendance ||
+    currentUser?.attendanceProfile?.allowRestDayWorkAttendance
+  );
 
   const branches = companyConfig?.branches || [];
   const assignedBranches = branches.filter((b: any) => (currentUser?.branchIds?.includes(b.id) || b.id === currentUser?.branchId));
@@ -192,17 +207,31 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
                   style={[
                     styles.shiftBadge,
                     isRosterWeeklyOff
-                      ? { backgroundColor: 'rgba(234, 179, 8, 0.4)', borderColor: '#eab308' }
+                      ? isRestDayAttendanceAllowed
+                        ? { backgroundColor: 'rgba(16, 185, 129, 0.35)', borderColor: '#10b981' }
+                        : { backgroundColor: 'rgba(234, 179, 8, 0.4)', borderColor: '#eab308' }
                       : { backgroundColor: 'rgba(0, 0, 0, 0.55)', borderColor: 'rgba(255, 255, 255, 0.3)' },
                   ]}
                 >
-                  <Icon name={isRosterWeeklyOff ? 'coffee' : 'clock'} size={11} color={isRosterWeeklyOff ? '#fde047' : '#38bdf8'} />
-                  <Text style={[styles.shiftText, { color: isRosterWeeklyOff ? '#fef08a' : '#ffffff' }]} numberOfLines={1}>
+                  <Icon
+                    name={isRosterWeeklyOff ? (isRestDayAttendanceAllowed ? 'check' : 'coffee') : 'clock'}
+                    size={11}
+                    color={isRosterWeeklyOff ? (isRestDayAttendanceAllowed ? '#6ee7b7' : '#fde047') : '#38bdf8'}
+                  />
+                  <Text
+                    style={[
+                      styles.shiftText,
+                      { color: isRosterWeeklyOff ? (isRestDayAttendanceAllowed ? '#a7f3d0' : '#fef08a') : '#ffffff' },
+                    ]}
+                    numberOfLines={1}
+                  >
                     {isRosterWeeklyOff
-                      ? 'Weekly Off'
+                      ? isRestDayAttendanceAllowed
+                        ? 'Weekly Off (Rest Day Work)'
+                        : 'Weekly Off'
                       : todayRoster?.shiftName
                         ? todayRoster.shiftName
-                        : (currentUser?.shift ? currentUser.shift.split(' ')[0] + ' Shift' : 'Regular Shift')}
+                        : `${resolvedShift.name} Shift`}
                   </Text>
                 </View>
                 <View style={styles.dateBadge}>
@@ -236,7 +265,9 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
                   color: isClockedIn
                     ? theme.success
                     : isRosterWeeklyOff
-                      ? theme.warning
+                      ? isRestDayAttendanceAllowed
+                        ? theme.success
+                        : theme.warning
                       : theme.danger,
                 },
               ]}
@@ -245,7 +276,9 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
               {isClockedIn && todayRecord
                 ? `Checked In (${todayRecord.clockIn})`
                 : isRosterWeeklyOff
-                  ? 'Weekly Off (Restricted)'
+                  ? isRestDayAttendanceAllowed
+                    ? 'Weekly Off (Rest Day Work Allowed)'
+                    : 'Weekly Off (Restricted)'
                   : 'Not Checked In'}
             </Text>
 
@@ -267,7 +300,7 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
                 <Icon name="camera" size={16} color="#ffffff" />
                 <Text style={styles.fullWidthActionBtnText}>Check Out</Text>
               </TouchableOpacity>
-            ) : isRosterWeeklyOff ? (
+            ) : isRosterWeeklyOff && !isRestDayAttendanceAllowed ? (
               <TouchableOpacity
                 style={[
                   styles.fullWidthActionBtn,
@@ -286,12 +319,17 @@ export function HomeScreen({ theme, onNavigate }: HomeScreenProps) {
               </TouchableOpacity>
             ) : (
               <TouchableOpacity
-                style={[styles.fullWidthActionBtn, { backgroundColor: theme.primary }]}
+                style={[
+                  styles.fullWidthActionBtn,
+                  { backgroundColor: isRosterWeeklyOff ? '#059669' : theme.primary },
+                ]}
                 onPress={() => onNavigate('attendance')}
                 activeOpacity={0.85}
               >
                 <Icon name="camera" size={16} color="#ffffff" />
-                <Text style={styles.fullWidthActionBtnText}>Check In</Text>
+                <Text style={styles.fullWidthActionBtnText}>
+                  {isRosterWeeklyOff ? 'Check In (Rest Day Work)' : 'Check In'}
+                </Text>
               </TouchableOpacity>
             )}
           </View>
