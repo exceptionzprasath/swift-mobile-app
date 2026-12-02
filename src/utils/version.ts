@@ -15,5 +15,5 @@ export function getAppVersion(): string {
   } catch (e) {
     console.warn('[Version] Failed to read native version:', e);
   }
-  return '1.1';
+  return '1.2';
 }

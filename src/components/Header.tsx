@@ -97,7 +97,7 @@ export function Header({
             />
           ) : (
             <Image
-              source={require('../assets/swift-logo.png')}
+              source={require('../assets/Creatonslogo.jpeg')}
               style={styles.logoImage}
               resizeMode="contain"
             />
@@ -221,8 +221,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   logoImage: {
-    width: 42,
-    height: 42,
-    transform: [{ scale: 1.3 }],
+    width: 38,
+    height: 38,
   },
 });

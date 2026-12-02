@@ -11,10 +11,12 @@ import {
   ActivityIndicator,
   Image,
   RefreshControl,
+  Linking,
 } from 'react-native';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import { ThemeColors } from '../theme/colors';
 import { Icon } from '../components/Icon';
+import { getDocumentDownloadUrl, downloadAndSaveDocumentPdf } from '../services/api';
 import {
   useAppContext,
   canRoleApproveDocInApp,
@@ -298,6 +300,10 @@ export type CompanyOfficialDocItem = {
   description: string;
   allowDownload: boolean;
   allowEmployeeRequest: boolean;
+  approvalRequired?: boolean;
+  canBeDownloaded?: boolean;
+  approvalMode?: 'sequential' | 'all_must_approve' | 'any_one';
+  approvers?: any[];
   terms: string;
   approvalChain?: string[];
 };
@@ -548,7 +554,7 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
     }
   };
 
-  const [activeTab, setActiveTab] = useState<'onboarding' | 'documents' | 'uploads' | 'approvals'>('onboarding');
+  const [activeTab, setActiveTab] = useState<'documents' | 'uploads' | 'approvals'>('documents');
   const [docSearchQuery, setDocSearchQuery] = useState('');
 
   // Dynamically resolve ALL onboarding agreement templates from Approval Settings
@@ -602,44 +608,140 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
     return DEFAULT_COMPANY_AGREEMENTS;
   }, [companyConfig]);
 
-  // Dynamically resolve ALL Non-Onboarding Company Documents (Requestable & Downloadable)
-  // Dynamically resolve ALL Company Documents (Categorized like Approval Settings)
+  // Dynamically resolve ALL Company Documents synced with Admin Panel Documentations (digitalDocs)
   const companyOfficialDocs: CompanyOfficialDocItem[] = useMemo(() => {
-    const allDocWorkflows: any[] =
-      companyConfig?.approvalWorkflows?.documents ||
-      companyConfig?.workflows?.documents ||
-      companyConfig?.documentTypes ||
-      [];
+    const rawDigitalDocs: any[] = Array.isArray(companyConfig?.digitalDocs)
+      ? companyConfig.digitalDocs.filter((d: any) => d && d.status !== 'DRAFT')
+      : [];
 
-    if (allDocWorkflows.length > 0) {
-      return allDocWorkflows
-        .filter((w: any) => w.active !== false)
-        .map((w: any) => {
-          const defaultMatch = DEFAULT_COMPANY_OFFICIAL_DOCS.find(
-            (d) => d.id === w.id || d.name.toLowerCase() === (w.name || '').toLowerCase()
-          );
+    const slugAliasMap: Record<string, string[]> = {
+      'doc-joining': ['joining form', 'joining_form'],
+      'doc-offer': ['offer letter', 'offer_letter'],
+      'doc-appointment': ['appointment letter', 'appointment_letter'],
+      'doc-nda': ['nda', 'non-disclosure agreement (nda)', 'non-disclosure agreement'],
+      'doc-code-conduct': ['code of conduct & workplace ethics', 'employee code of conduct', 'code of conduct'],
+      'doc-asset-handover': ['asset handover forms', 'asset handover form'],
+      'doc-prob-confirm': ['probation confirmation letter', 'probation confirmation'],
+      'doc-prob-ext': ['probation extension letter', 'probation extension'],
+      'doc-transfer': ['transfer letter'],
+      'doc-promotion': ['promotion letter'],
+      'doc-increment': ['increment / compensation revision letter', 'increment letter', 'salary revision letter'],
+      'doc-show-cause': ['show cause notice'],
+      'doc-warning': ['warning letter'],
+      'doc-relieve': ['relieving letter'],
+      'doc-exp': ['work experience certificate', 'experience certificate'],
+      'doc-salary-cert': ['salary & income certificate', 'salary certificate'],
+      'doc-bonafide': ['bonafide employment certificate', 'bonafide certificate'],
+      'doc-emp-verif': ['employment verification letter'],
+      'doc-visa-noc': ['visa support & no objection certificate (noc)', 'no objection certificate', 'noc'],
+    };
 
-          const manualStepRoles = (w.manualSteps || []).map((s: any) => s.role || s.name || 'HR Manager');
+    const stripHtmlToText = (html?: string) =>
+      html
+        ? html
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/p>/gi, '\n\n')
+            .replace(/<\/li>/gi, '\n')
+            .replace(/<[^>]+>/g, '')
+            .replace(/&nbsp;/g, ' ')
+            .trim()
+        : '';
 
-          return {
-            id: w.id,
-            code: defaultMatch?.code || (w.id ? w.id.replace('doc-', '').toUpperCase().slice(0, 4) : 'DOC'),
-            name: w.name || defaultMatch?.name || 'Company Document',
-            group: w.group || defaultMatch?.group || 'Official Records',
-            description: w.description || defaultMatch?.description || 'Official company letter template.',
-            allowDownload: w.allowDownload !== false,
-            allowEmployeeRequest: w.allowEmployeeRequest !== false,
-            terms:
-              w.documentTemplate ||
-              defaultMatch?.terms ||
-              `Date: {{current_date}}\n\nTo,\n{{employee_name}} ({{employee_code}})\n\nSubject: ${w.name}\n\nThis is an official document from {{company_name}}.\n\nSincerely,\nFor {{company_name}}`,
-            approvalChain: manualStepRoles.length > 0 ? manualStepRoles : ['HR Manager'],
-          };
-        });
-    }
+    const matchedDigitalIds = new Set<string>();
 
-    return DEFAULT_COMPANY_OFFICIAL_DOCS;
-  }, [companyConfig]);
+    const findMatchingDigitalDoc = (baseDoc: CompanyOfficialDocItem) => {
+      const aliases = [baseDoc.name.toLowerCase().trim(), ...(slugAliasMap[baseDoc.id] || [])];
+      const matchesType = (d: any) => {
+        const dName = (d.name || '').toLowerCase().trim();
+        const dType = (d.documentType || '').toLowerCase().trim();
+        if (d.id === baseDoc.id) return true;
+        return aliases.some((a) => dName === a || dType === a);
+      };
+      const matchesEmp = (d: any) =>
+        currentUser &&
+        (d.employeeId === currentUser.id ||
+          (currentUser.empCode && d.employeeCode === currentUser.empCode));
+
+      const found =
+        rawDigitalDocs.find((d) => matchesEmp(d) && matchesType(d)) ||
+        rawDigitalDocs.find((d) => matchesType(d)) ||
+        null;
+      if (found) {
+        rawDigitalDocs.filter((d) => matchesType(d)).forEach((d) => matchedDigitalIds.add(d.id));
+      }
+      return found;
+    };
+
+    const resolvedDefaults: CompanyOfficialDocItem[] = DEFAULT_COMPANY_OFFICIAL_DOCS.map((baseDoc) => {
+      const matched = findMatchingDigitalDoc(baseDoc);
+      if (matched) {
+        const isApprovalReq = !!matched.approvalRequired;
+        const canDownload = matched.canBeDownloaded !== false;
+        const rawApprovers = Array.isArray(matched.approvers) ? matched.approvers : [];
+        const chain =
+          rawApprovers.length > 0
+            ? rawApprovers.map((a: any) => a.approverRoleOrName || a.roleType || 'HR Manager')
+            : ['HR Manager'];
+
+        return {
+          ...baseDoc,
+          name: matched.name || baseDoc.name,
+          group: matched.category || baseDoc.group,
+          approvalRequired: isApprovalReq,
+          canBeDownloaded: canDownload,
+          allowDownload: !isApprovalReq && canDownload,
+          allowEmployeeRequest: isApprovalReq,
+          approvalMode: matched.approvalMode || 'sequential',
+          approvers: rawApprovers,
+          approvalChain: chain,
+          terms: stripHtmlToText(matched.contentHtml) || baseDoc.terms,
+        };
+      }
+
+      // Default template when no custom override has been saved in Admin Panel Documentations yet:
+      // Can be downloaded directly without approval unless Approval Required is enabled in Admin Panel
+      return {
+        ...baseDoc,
+        approvalRequired: false,
+        canBeDownloaded: baseDoc.allowDownload !== false,
+        allowDownload: baseDoc.allowDownload !== false,
+        allowEmployeeRequest: false,
+        approvalMode: 'sequential',
+        approvers: [],
+        approvalChain: ['HR Manager'],
+      };
+    });
+
+    // Include any custom documents created in Admin Panel Documentations
+    const customDigitalDocs: CompanyOfficialDocItem[] = rawDigitalDocs
+      .filter((d) => !matchedDigitalIds.has(d.id))
+      .map((d) => {
+        const isApprovalReq = !!d.approvalRequired;
+        const canDownload = d.canBeDownloaded !== false;
+        const rawApprovers = Array.isArray(d.approvers) ? d.approvers : [];
+        const chain =
+          rawApprovers.length > 0
+            ? rawApprovers.map((a: any) => a.approverRoleOrName || a.roleType || 'HR Manager')
+            : ['HR Manager'];
+        return {
+          id: d.id,
+          code: (d.docNumber || d.name || 'DOC').toUpperCase().slice(0, 6),
+          name: d.name || 'Company Document',
+          group: d.category || 'Custom Documents',
+          description: d.delivery?.subject || 'Official company document template.',
+          approvalRequired: isApprovalReq,
+          canBeDownloaded: canDownload,
+          allowDownload: !isApprovalReq && canDownload,
+          allowEmployeeRequest: isApprovalReq,
+          approvalMode: d.approvalMode || 'sequential',
+          approvers: rawApprovers,
+          approvalChain: chain,
+          terms: stripHtmlToText(d.contentHtml) || `Official ${d.name || 'Document'} from {{company_name}}.`,
+        };
+      });
+
+    return [...resolvedDefaults, ...customDigitalDocs];
+  }, [companyConfig, currentUser]);
 
   // Selected Category Filter State
   const [selectedDocCategory, setSelectedDocCategory] = useState<string>('All');
@@ -689,6 +791,32 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
 
   // Modal states for viewing / downloading document
   const [previewingLetter, setPreviewingLetter] = useState<CompanyOfficialDocItem | null>(null);
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+
+  const handleDirectDownloadPdf = async (docItem: CompanyOfficialDocItem | null) => {
+    if (!docItem || downloadingDocId) return;
+    setDownloadingDocId(docItem.id);
+    try {
+      const tId = companyConfig?.tenantId || currentUser?.tenantId || 'superadmin';
+      const empId = currentUser?.id || currentUser?.empCode || '';
+      const res = await downloadAndSaveDocumentPdf(tId, docItem.id, empId);
+      setPreviewingLetter(null);
+      if (res.success) {
+        if (res.savedNatively) {
+          Alert.alert(
+            'PDF Saved to Phone',
+            `"${res.filename}" has been downloaded and saved directly to your phone's Downloads folder (${res.savedPath}).`
+          );
+        }
+      } else {
+        Alert.alert('Download Error', res.error || 'Could not download document PDF.');
+      }
+    } catch (err: any) {
+      Alert.alert('Download Error', 'Could not download document PDF: ' + (err?.message || err));
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
 
   // Modal states for doc requests
   const [signingDocReq, setSigningDocReq] = useState<DocRequest | null>(null);
@@ -728,14 +856,61 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
 
   // Doc requests issued to current employee
   const myIssuedDocs = (docRequests || []).filter(
-    (d) => d.employeeId === currentUser?.id || d.employeeId === currentUser?.empCode
+    (d) =>
+      d.employeeId === currentUser?.id ||
+      d.employeeId === currentUser?.empCode ||
+      ((d as any).employeeCode && currentUser?.empCode && (d as any).employeeCode === currentUser.empCode)
   );
 
-  // Pending Approvals for Manager/HR
-  const pendingApprovals = (docRequests || []).filter((d) => {
-    if (d.status !== 'pending') return false;
+  // Documents manually sent by HR Admin or approved for the employee
+  const hrSentDocs = myIssuedDocs.filter(
+    (d: any) => d.issuedByAdmin || d.status === 'approved'
+  );
+
+  const stepMatchesCurrentUser = (step: any): boolean => {
+    if (!step || !currentUser) return false;
+    const uId = currentUser.id;
+    const uName = (currentUser.name || '').toLowerCase().trim();
+    const uDesig = (currentUser.designation || '').toLowerCase().trim();
+    const uRole = (userRole?.name || '').toLowerCase().trim();
+
+    if (uId && step.approverEmployeeId && step.approverEmployeeId === uId) return true;
+    if (uId && Array.isArray(step.approverEmployeeIds) && step.approverEmployeeIds.includes(uId)) return true;
+
+    const label = (step.approver || step.approverRoleOrName || '').toLowerCase().trim();
+    const rType = (step.roleType || '').toLowerCase().trim();
+
+    if (uName && (label === uName || label.startsWith(uName + ' (') || label.includes(uName))) return true;
+    if (uRole && (label === uRole || rType === uRole || label.includes(uRole))) return true;
+    if (uDesig && (label === uDesig || rType === uDesig || label.includes(uDesig))) return true;
+    return false;
+  };
+
+  const canCurrentUserActOnRequest = (d: DocRequest): boolean => {
+    if (!d || d.status !== 'pending') return false;
+    const mode = d.approvalMode || 'sequential';
+    const steps = Array.isArray(d.steps) ? d.steps : [];
+
+    if (mode === 'sequential') {
+      const activeIdx =
+        d.currentStep !== undefined && steps[d.currentStep]?.status === 'pending'
+          ? d.currentStep
+          : steps.findIndex((s) => s.status === 'pending');
+      if (activeIdx !== -1 && stepMatchesCurrentUser(steps[activeIdx])) {
+        return true;
+      }
+    } else {
+      if (steps.some((s) => s.status === 'pending' && stepMatchesCurrentUser(s))) {
+        return true;
+      }
+    }
+
+    if (currentUser?.roleName === 'CEO / Super Admin') return true;
     return canRoleApproveDocInApp(userRole, d.letterKey);
-  });
+  };
+
+  // Pending Approvals for Manager / Higher Authority / HR
+  const pendingApprovals = (docRequests || []).filter((d) => canCurrentUserActOnRequest(d));
 
   // Calculate pending sign count for badge
   const pendingAgreementCount = companyAgreements.filter((agr) => {
@@ -911,10 +1086,10 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
     );
   };
 
-  // --- Handlers for Manager Approvals ---
+  // --- Handlers for Manager / Higher Authority Approvals ---
   const handleOpenActionModal = (req: DocRequest, action: 'approve' | 'forward' | 'reject') => {
-    if (!canRoleApproveDocInApp(userRole, req.letterKey)) {
-      Alert.alert('Access Denied', `Your assigned role (${userRole?.name || 'Employee'}) does not have permission.`);
+    if (!canCurrentUserActOnRequest(req)) {
+      Alert.alert('Access Denied', `You are not the designated approver for the current stage of this document.`);
       return;
     }
     setActingDoc({ req, action });
@@ -964,13 +1139,21 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
       letterTitle: requestingDoc.name,
       note: requestDocNote.trim(),
       approvalChain: requestingDoc.approvalChain || ['HR Manager'],
+      approvalMode: requestingDoc.approvalMode || 'sequential',
+      approvers: requestingDoc.approvers,
     });
     setSubmittingDocReq(false);
 
     if (ok) {
+      const modeLabel =
+        requestingDoc.approvalMode === 'all_must_approve'
+          ? 'All Must Approve'
+          : requestingDoc.approvalMode === 'any_one'
+          ? 'Any One Can Approve'
+          : 'Sequential';
       Alert.alert(
-        'Request Submitted Successfully',
-        `Your request for "${requestingDoc.name}" has been submitted for approval. You will receive email notifications as each approver acts.`
+        'Request Sent for Approval',
+        `Your request for "${requestingDoc.name}" has been sent through the ${modeLabel} approval workflow (${(requestingDoc.approvalChain || ['HR Manager']).join(' → ')}).`
       );
       setRequestingDoc(null);
       setRequestDocNote('');
@@ -1002,33 +1185,8 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
         </View>
       </View>
 
-      {/* Segmented Tab Navigation (4 Tabs) */}
+      {/* Segmented Tab Navigation */}
       <View style={[styles.tabsContainer, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}>
-        <TouchableOpacity
-          style={[
-            styles.tabBtn,
-            activeTab === 'onboarding' && [styles.activeTabBtn, { backgroundColor: theme.card }],
-          ]}
-          onPress={() => setActiveTab('onboarding')}
-        >
-          <View style={styles.tabBadgeRow}>
-            <Text
-              style={[
-                styles.tabText,
-                { color: activeTab === 'onboarding' ? theme.primary : theme.textMuted },
-                activeTab === 'onboarding' && styles.activeTabText,
-              ]}
-            >
-              Onboarding
-            </Text>
-            {totalActionNeeded > 0 && (
-              <View style={[styles.counterBadge, { backgroundColor: '#ef4444' }]}>
-                <Text style={styles.counterText}>{totalActionNeeded}</Text>
-              </View>
-            )}
-          </View>
-        </TouchableOpacity>
-
         <TouchableOpacity
           style={[
             styles.tabBtn,
@@ -1046,9 +1204,9 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
             >
               Documents
             </Text>
-            {companyOfficialDocs.length > 0 && (
+            {hrSentDocs.length > 0 && (
               <View style={[styles.counterBadge, { backgroundColor: theme.primary }]}>
-                <Text style={styles.counterText}>{companyOfficialDocs.length}</Text>
+                <Text style={styles.counterText}>{hrSentDocs.length}</Text>
               </View>
             )}
           </View>
@@ -1108,453 +1266,158 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
       </View>
 
       {/* ============================================================ */}
-      {/* TAB 1: ONBOARDING & COMPANY AGREEMENTS (E-SIGN & ACKNOWLEDGE) */}
-      {/* ============================================================ */}
-      {activeTab === 'onboarding' && (
-        <View style={styles.tabSection}>
-          <View style={[styles.infoBanner, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}>
-            <Icon name="document" size={20} color={theme.primary} />
-            <Text style={[styles.infoBannerText, { color: theme.textPrimary }]}>
-              Please review each onboarding document below, acknowledge the terms, and e-sign. Your signed copies will be instantly updated in the company admin records.
-            </Text>
-          </View>
-
-          <Text style={[styles.sectionTitle, { color: theme.textPrimary, marginTop: 14 }]}>
-            Company Onboarding Agreements ({companyAgreements.length})
-          </Text>
-
-          <View style={styles.cardList}>
-            {companyAgreements.map((agr) => {
-              const isSigned = !!signedDocs[agr.code] || (agr.code === 'APT' && currentUser?.acceptance?.signed);
-              const sigInfo = signedDocs[agr.code];
-              const signedDate = sigInfo?.signedAt || currentUser?.acceptance?.signedAt;
-              const signedBy = sigInfo?.signatureText || currentUser?.name;
-
-              return (
-                <View
-                  key={agr.code}
-                  style={[
-                    styles.docCard,
-                    {
-                      backgroundColor: theme.card,
-                      borderColor: !isSigned ? '#f59e0b' : theme.cardBorder,
-                      borderWidth: !isSigned ? 1.5 : 1,
-                    },
-                  ]}
-                >
-                  <View style={[styles.docIconBg, { backgroundColor: isSigned ? '#dcfce7' : '#fef3c7' }]}>
-                    <Icon name="document" size={22} color={isSigned ? '#16a34a' : '#d97706'} />
-                  </View>
-
-                  <View style={{ flex: 1, marginRight: 8 }}>
-                    <View style={styles.titleRow}>
-                      <Text style={[styles.docTitle, { color: theme.textPrimary }]}>{agr.title}</Text>
-                    </View>
-                    <Text style={[styles.docMeta, { color: theme.textMuted }]}>
-                      Code: {agr.code} · {agr.category}
-                    </Text>
-                    <Text style={[styles.docDesc, { color: theme.textMuted }]} numberOfLines={2}>
-                      {agr.description}
-                    </Text>
-
-                    {/* Status badge */}
-                    <View style={styles.statusPillRow}>
-                      {isSigned ? (
-                        <View style={[styles.statusPill, { backgroundColor: '#dcfce7' }]}>
-                          <Text style={[styles.statusPillText, { color: '#15803d' }]}>
-                            ✅ Signed by {signedBy} · {signedDate ? new Date(signedDate).toLocaleDateString() : 'Active'}
-                          </Text>
-                        </View>
-                      ) : (
-                        <View style={[styles.statusPill, { backgroundColor: '#fee2e2' }]}>
-                          <Text style={[styles.statusPillText, { color: '#b91c1c' }]}>
-                            ✍️ Pending Employee Signature
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-                  </View>
-
-                  {/* Action button */}
-                  <View style={styles.actionsCol}>
-                    {!isSigned ? (
-                      <TouchableOpacity
-                        style={[styles.signBtn, { backgroundColor: theme.primary }]}
-                        onPress={() => handleOpenSignAgreement(agr)}
-                      >
-                        <Text style={styles.signBtnText}>Sign &amp; Accept</Text>
-                      </TouchableOpacity>
-                    ) : (
-                      <TouchableOpacity
-                        style={[styles.reSignBtn, { borderColor: theme.cardBorder }]}
-                        onPress={() => handleOpenSignAgreement(agr)}
-                      >
-                        <Text style={[styles.reSignBtnText, { color: theme.primary }]}>View / Re-sign</Text>
-                      </TouchableOpacity>
-                    )}
-                  </View>
-                </View>
-              );
-            })}
-          </View>
-        </View>
-      )}
-
-      {/* ============================================================ */}
-      {/* TAB 2: OFFICIAL DOCUMENTS, CERTIFICATES & REQUESTS (CATEGORIZED) */}
+      {/* TAB 1: RECEIVED FROM HR (SENT DOCUMENTS) */}
       {/* ============================================================ */}
       {activeTab === 'documents' && (
         <View style={styles.tabSection}>
           <View style={[styles.infoBanner, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}>
             <Icon name="document" size={20} color={theme.primary} />
             <Text style={[styles.infoBannerText, { color: theme.textPrimary }]}>
-              Browse official company letters and certificates categorized dynamically by lifecycle stage. Download approved documents directly or submit requests for multi-stage approval.
+              View and download official company letters and documents sent to you by Human Resources.
             </Text>
           </View>
 
-          {/* Search bar */}
-          <View style={[styles.searchBox, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}>
-            <Icon name="document" size={16} color={theme.textMuted} />
-            <TextInput
-              style={[styles.searchInput, { color: theme.textPrimary }]}
-              value={docSearchQuery}
-              onChangeText={setDocSearchQuery}
-              placeholder="Search letters, certificates & policies..."
-              placeholderTextColor={theme.textMuted}
-            />
-            {docSearchQuery.length > 0 && (
-              <TouchableOpacity onPress={() => setDocSearchQuery('')}>
-                <Text style={{ color: theme.textMuted, fontSize: 13 }}>✕</Text>
-              </TouchableOpacity>
-            )}
-          </View>
+          <View style={[styles.categoryGroupSection, { marginBottom: 14 }]}>
+            <View
+              style={[
+                styles.categoryGroupHeader,
+                {
+                  backgroundColor: theme.isDark ? 'rgba(16, 185, 129, 0.18)' : '#dcfce7',
+                  borderColor: '#10b981',
+                },
+              ]}
+            >
+              <View style={styles.categoryGroupHeaderLeft}>
+                <View style={[styles.categoryGroupIconCircle, { backgroundColor: theme.card }]}>
+                  <Icon name="document" size={14} color="#15803d" />
+                </View>
+                <Text style={[styles.categoryGroupTitle, { color: '#15803d' }]}>
+                  📬 Received from HR (Sent Documents)
+                </Text>
+              </View>
 
-          {/* Dynamic Category Filter Pills */}
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.categoryPillsScroll}
-            contentContainerStyle={styles.categoryPillsContainer}
-          >
-            {docCategories.map((cat) => {
-              const isSelected = selectedDocCategory === cat;
-              const count =
-                cat === 'All'
-                  ? companyOfficialDocs.length
-                  : companyOfficialDocs.filter((d) => d.group === cat).length;
-
-              return (
-                <TouchableOpacity
-                  key={cat}
-                  style={[
-                    styles.categoryPillBtn,
-                    isSelected
-                      ? { backgroundColor: theme.primary, borderColor: theme.primary }
-                      : { backgroundColor: theme.card, borderColor: theme.cardBorder },
-                  ]}
-                  onPress={() => setSelectedDocCategory(cat)}
-                  activeOpacity={0.75}
-                >
-                  <Text
-                    style={[
-                      styles.categoryPillText,
-                      { color: isSelected ? '#ffffff' : theme.textPrimary },
-                    ]}
-                  >
-                    {cat}
-                  </Text>
-                  <View
-                    style={[
-                      styles.categoryPillBadge,
-                      {
-                        backgroundColor: isSelected
-                          ? 'rgba(255, 255, 255, 0.25)'
-                          : theme.isDark
-                          ? 'rgba(255, 255, 255, 0.1)'
-                          : '#f1f5f9',
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.categoryPillBadgeText,
-                        { color: isSelected ? '#ffffff' : theme.textMuted },
-                      ]}
-                    >
-                      {count}
-                    </Text>
-                  </View>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-
-          {/* Grouped Categorized Document Sections */}
-          {Object.keys(categorizedDocs).length === 0 ? (
-            <View style={[styles.emptyCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
-              <Icon name="info" size={20} color={theme.textMuted} />
-              <Text style={[styles.emptyText, { color: theme.textMuted }]}>
-                No documents found matching "{docSearchQuery}".
-              </Text>
+              <View style={[styles.categoryGroupCountPill, { backgroundColor: theme.card }]}>
+                <Text style={[styles.categoryGroupCountText, { color: '#15803d' }]}>
+                  {hrSentDocs.length} {hrSentDocs.length === 1 ? 'Doc' : 'Docs'}
+                </Text>
+              </View>
             </View>
-          ) : (
-            Object.entries(categorizedDocs).map(([groupTitle, docs]) => {
-              const isGroupOnboarding = groupTitle.toLowerCase().includes('onboarding');
-              const isGroupProbation = groupTitle.toLowerCase().includes('probation');
-              const isGroupMovement = groupTitle.toLowerCase().includes('movement');
-              const isGroupDiscipline = groupTitle.toLowerCase().includes('discipline');
-              const isGroupExit = groupTitle.toLowerCase().includes('exit');
-              const isGroupVerification = groupTitle.toLowerCase().includes('verification');
 
-              const groupHeaderBg = isGroupOnboarding
-                ? theme.isDark ? theme.primary + '25' : theme.tealSoft
+            {hrSentDocs.length === 0 ? (
+              <View style={[styles.emptyCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+                <Icon name="document" size={30} color={theme.textMuted} />
+                <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>No Documents Received Yet</Text>
+                <Text style={[styles.emptyText, { color: theme.textMuted }]}>
+                  Official letters and certificates sent to you by HR will appear here for viewing and download.
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.cardList}>
+                {hrSentDocs.map((sentDoc: any) => {
+                  const targetDocId = sentDoc.digitalDocId || sentDoc.letterKey || sentDoc.id;
+                  const sentItemForPreview: CompanyOfficialDocItem = {
+                    id: targetDocId,
+                    code: (sentDoc.docNumber || sentDoc.letterTitle || 'DOC').toUpperCase().slice(0, 10),
+                    name: sentDoc.letterTitle || 'Official Document',
+                    group: sentDoc.category || 'Sent by HR',
+                    description: sentDoc.note || `Issued by ${sentDoc.sentBy || 'HR Admin'}`,
+                    approvalRequired: false,
+                    canBeDownloaded: sentDoc.canBeDownloaded !== false,
+                    allowDownload: sentDoc.canBeDownloaded !== false,
+                    allowEmployeeRequest: false,
+                    approvalMode: 'sequential',
+                    approvers: [],
+                    approvalChain: [sentDoc.sentBy || 'HR Admin'],
+                    terms:
+                      sentDoc.templateBody ||
+                      `Official ${sentDoc.letterTitle || 'Document'} issued to ${currentUser?.name || 'Employee'}.`,
+                  };
 
-                : isGroupProbation
-                ? theme.isDark ? 'rgba(217, 119, 6, 0.15)' : '#fef3c7'
-                : isGroupMovement
-                ? theme.isDark ? 'rgba(126, 34, 206, 0.15)' : '#f3e8ff'
-                : isGroupDiscipline
-                ? theme.isDark ? 'rgba(220, 38, 38, 0.15)' : '#fee2e2'
-                : isGroupExit
-                ? theme.isDark ? 'rgba(194, 65, 12, 0.15)' : '#ffedd5'
-                : isGroupVerification
-                ? theme.isDark ? 'rgba(22, 163, 74, 0.15)' : '#dcfce7'
-                : theme.inputBg;
-
-              const groupTextColor = isGroupOnboarding
-                ? '#0369a1'
-                : isGroupProbation
-                ? '#b45309'
-                : isGroupMovement
-                ? '#7e22ce'
-                : isGroupDiscipline
-                ? '#b91c1c'
-                : isGroupExit
-                ? '#c2410c'
-                : isGroupVerification
-                ? '#15803d'
-                : theme.primary;
-
-              return (
-                <View key={groupTitle} style={styles.categoryGroupSection}>
-                  {/* Category Header Banner */}
-                  <View
-                    style={[
-                      styles.categoryGroupHeader,
-                      {
-                        backgroundColor: groupHeaderBg,
-                        borderColor: theme.cardBorder,
-                      },
-                    ]}
-                  >
-                    <View style={styles.categoryGroupHeaderLeft}>
-                      <View
-                        style={[
-                          styles.categoryGroupIconCircle,
-                          { backgroundColor: theme.card },
-                        ]}
-                      >
-                        <Icon
-                          name={
-                            isGroupOnboarding
-                              ? 'user'
-                              : isGroupProbation
-                              ? 'clock'
-                              : isGroupMovement
-                              ? 'sparkles'
-                              : isGroupDiscipline
-                              ? 'alert-circle'
-                              : isGroupExit
-                              ? 'logout'
-                              : isGroupVerification
-                              ? 'shield'
-                              : 'document'
-                          }
-                          size={14}
-                          color={groupTextColor}
-                        />
-                      </View>
-                      <Text
-                        style={[
-                          styles.categoryGroupTitle,
-                          { color: groupTextColor },
-                        ]}
-                      >
-                        {groupTitle}
-                      </Text>
-                    </View>
-
+                  return (
                     <View
+                      key={sentDoc.id}
                       style={[
-                        styles.categoryGroupCountPill,
-                        { backgroundColor: theme.card },
+                        styles.docCard,
+                        {
+                          backgroundColor: theme.card,
+                          borderColor: '#10b981',
+                          borderWidth: 1.5,
+                        },
                       ]}
                     >
-                      <Text
-                        style={[
-                          styles.categoryGroupCountText,
-                          { color: groupTextColor },
-                        ]}
-                      >
-                        {docs.length} {docs.length === 1 ? 'Doc' : 'Docs'}
-                      </Text>
-                    </View>
-                  </View>
+                      <View style={[styles.docIconBg, { backgroundColor: '#dcfce7' }]}>
+                        <Icon name="document" size={22} color="#16a34a" />
+                      </View>
 
-                  {/* Document Cards in this Category */}
-                  <View style={styles.cardList}>
-                    {docs.map((doc) => {
-                      const existingReq = myIssuedDocs.find(
-                        (r) =>
-                          r.letterKey === doc.id ||
-                          r.letterTitle?.toLowerCase() === doc.name.toLowerCase()
-                      );
+                      <View style={{ flex: 1, marginRight: 8 }}>
+                        <View style={styles.titleRow}>
+                          <Text style={[styles.docTitle, { color: theme.textPrimary }]}>
+                            {sentDoc.letterTitle || 'Official Document'}
+                          </Text>
+                        </View>
 
-                      const isPending = existingReq?.status === 'pending';
-                      const isApproved = existingReq?.status === 'approved';
-                      const isRejected = existingReq?.status === 'rejected';
+                        <Text style={[styles.docMeta, { color: theme.textMuted }]}>
+                          {sentDoc.docNumber ? `Ref: ${sentDoc.docNumber} · ` : ''}
+                          Sent: {sentDoc.sentAt ? new Date(sentDoc.sentAt).toLocaleDateString() : sentDoc.requestedOn || 'Recently'}
+                        </Text>
 
-                      const totalSteps = existingReq?.steps?.length || 1;
-                      const currentStepIdx = (existingReq?.currentStep || 0) + 1;
-                      const currentApprover =
-                        existingReq?.steps?.[existingReq?.currentStep || 0]?.approver || 'Approver';
+                        {sentDoc.note ? (
+                          <Text style={[styles.docDesc, { color: theme.textMuted }]} numberOfLines={2}>
+                            {sentDoc.note}
+                          </Text>
+                        ) : null}
 
-                      return (
-                        <View
-                          key={doc.id}
-                          style={[
-                            styles.docCard,
-                            {
-                              backgroundColor: theme.card,
-                              borderColor: isApproved
-                                ? '#10b981'
-                                : isPending
-                                ? '#f59e0b'
-                                : theme.cardBorder,
-                              borderWidth: isApproved || isPending ? 1.5 : 1,
-                            },
-                          ]}
-                        >
-                          <View
-                            style={[
-                              styles.docIconBg,
-                              {
-                                backgroundColor: isApproved
-                                  ? '#dcfce7'
-                                  : isPending
-                                  ? '#fef3c7'
-                                  : groupHeaderBg,
-                              },
-                            ]}
-                          >
-                            <Icon
-                              name="document"
-                              size={22}
-                              color={
-                                isApproved
-                                  ? '#16a34a'
-                                  : isPending
-                                  ? '#d97706'
-                                  : groupTextColor
-                              }
-                            />
-                          </View>
-
-                          <View style={{ flex: 1, marginRight: 8 }}>
-                            <View style={styles.titleRow}>
-                              <Text style={[styles.docTitle, { color: theme.textPrimary }]}>
-                                {doc.name}
-                              </Text>
-                            </View>
-
-                            <Text style={[styles.docMeta, { color: theme.textMuted }]}>
-                              Code: {doc.code} · {doc.group}
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                          <View style={[styles.attrBadge, { backgroundColor: '#dcfce7' }]}>
+                            <Text style={[styles.attrBadgeText, { color: '#15803d' }]}>
+                              {sentDoc.autoIssuedOnOnboarding
+                                ? '🎉 Auto-Sent on 100% Onboarding (Mail & App)'
+                                : sentDoc.issuedByAdmin
+                                ? `✅ Sent by ${sentDoc.sentBy || 'HR'} (${
+                                    sentDoc.sentChannel === 'both'
+                                      ? 'Mail & App'
+                                      : sentDoc.sentChannel === 'email'
+                                      ? 'Email'
+                                      : 'Mobile App'
+                                  })`
+                                : '✅ Approved & Issued'}
                             </Text>
-
-                            <Text style={[styles.docDesc, { color: theme.textMuted }]} numberOfLines={2}>
-                              {doc.description}
-                            </Text>
-
-                            {/* Attribute Badges */}
-                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
-                              {doc.allowDownload && (
-                                <View style={[styles.attrBadge, { backgroundColor: '#dcfce7' }]}>
-                                  <Text style={[styles.attrBadgeText, { color: '#15803d' }]}>📥 Downloadable</Text>
-                                </View>
-                              )}
-                              {doc.allowEmployeeRequest && (
-                                <View style={[styles.attrBadge, { backgroundColor: theme.isDark ? theme.primary + '25' : theme.tealSoft }]}>
-                                  <Text style={[styles.attrBadgeText, { color: theme.primary }]}>📝 Requestable</Text>
-                                </View>
-                              )}
-
-                            </View>
-
-                            {/* Request status banner if exists */}
-                            {existingReq && (
-                              <View style={{ marginTop: 8 }}>
-                                {isPending && (
-                                  <View style={[styles.statusPill, { backgroundColor: '#fef3c7' }]}>
-                                    <Text style={[styles.statusPillText, { color: '#b45309' }]}>
-                                      ⏳ In Review: Step {currentStepIdx} of {totalSteps} ({currentApprover})
-                                    </Text>
-                                  </View>
-                                )}
-                                {isApproved && (
-                                  <View style={[styles.statusPill, { backgroundColor: '#dcfce7' }]}>
-                                    <Text style={[styles.statusPillText, { color: '#15803d' }]}>
-                                      ✅ Approved by Management · Ready to Download
-                                    </Text>
-                                  </View>
-                                )}
-                                {isRejected && (
-                                  <View style={[styles.statusPill, { backgroundColor: '#fee2e2' }]}>
-                                    <Text style={[styles.statusPillText, { color: '#b91c1c' }]}>
-                                      ❌ Request Declined
-                                    </Text>
-                                  </View>
-                                )}
-                              </View>
-                            )}
-                          </View>
-
-                          {/* Action buttons */}
-                          <View style={styles.actionsCol}>
-                            {doc.allowDownload && (
-                              <TouchableOpacity
-                                style={[styles.downloadBtn, { backgroundColor: '#059669', marginBottom: doc.allowEmployeeRequest ? 6 : 0 }]}
-                                onPress={() => setPreviewingLetter(doc)}
-                              >
-                                <Text style={styles.downloadBtnText}>📥 Download</Text>
-                              </TouchableOpacity>
-                            )}
-
-                            {doc.allowEmployeeRequest && (
-                              <TouchableOpacity
-                                style={[
-                                  styles.requestDocBtn,
-                                  {
-                                    backgroundColor: isPending ? theme.inputBg : theme.primary,
-                                    borderColor: isPending ? theme.cardBorder : theme.primary,
-                                  },
-                                ]}
-                                onPress={() => handleOpenRequestDoc(doc)}
-                                disabled={isPending}
-                              >
-                                <Text style={[styles.requestDocBtnText, isPending && { color: theme.textMuted }]}>
-                                  {isPending ? 'In Review' : 'Request'}
-                                </Text>
-                              </TouchableOpacity>
-                            )}
                           </View>
                         </View>
-                      );
-                    })}
-                  </View>
-                </View>
-              );
-            })
-          )}
+                      </View>
+
+                      <View style={styles.actionsCol}>
+                        <TouchableOpacity
+                          style={[
+                            styles.downloadBtn,
+                            {
+                              backgroundColor: theme.isDark ? 'rgba(255,255,255,0.1)' : '#f1f5f9',
+                              marginBottom: 6,
+                            },
+                          ]}
+                          onPress={() => setPreviewingLetter(sentItemForPreview)}
+                        >
+                          <Text style={[styles.downloadBtnText, { color: theme.textPrimary }]}>👁️ View</Text>
+                        </TouchableOpacity>
+
+                        {sentDoc.canBeDownloaded !== false && (
+                          <TouchableOpacity
+                            style={[styles.downloadBtn, { backgroundColor: '#059669' }]}
+                            onPress={() => handleDirectDownloadPdf(sentItemForPreview)}
+                            disabled={downloadingDocId === targetDocId}
+                          >
+                            <Text style={styles.downloadBtnText}>
+                              {downloadingDocId === targetDocId ? '⏳ Saving...' : '📥 Download'}
+                            </Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
         </View>
       )}
 
@@ -1690,8 +1553,56 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
                   ) : null}
 
                   <Text style={[styles.reqDate, { color: theme.textMuted }]}>
-                    Requested by {req.requestedBy} on {new Date(req.requestedAt).toLocaleDateString()}
+                    Requested by {req.requestedBy} on {new Date(req.requestedAt).toLocaleDateString()} · Strategy:{' '}
+                    {req.approvalMode === 'all_must_approve'
+                      ? 'All Must Approve'
+                      : req.approvalMode === 'any_one'
+                      ? 'Any One Can Approve'
+                      : 'Sequential'}
                   </Text>
+
+                  {Array.isArray(req.steps) && req.steps.length > 0 && (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8, marginBottom: 4 }}>
+                      {req.steps.map((st, sIdx) => {
+                        const isCurrent =
+                          (req.approvalMode || 'sequential') === 'sequential'
+                            ? sIdx === (req.currentStep || 0) && st.status === 'pending'
+                            : st.status === 'pending';
+                        const bg =
+                          st.status === 'approved'
+                            ? '#dcfce7'
+                            : st.status === 'rejected'
+                            ? '#fee2e2'
+                            : isCurrent
+                            ? '#fef3c7'
+                            : '#f1f5f9';
+                        const col =
+                          st.status === 'approved'
+                            ? '#15803d'
+                            : st.status === 'rejected'
+                            ? '#b91c1c'
+                            : isCurrent
+                            ? '#b45309'
+                            : '#64748b';
+                        return (
+                          <View
+                            key={`${req.id}-appr-st-${sIdx}`}
+                            style={{
+                              backgroundColor: bg,
+                              paddingHorizontal: 8,
+                              paddingVertical: 3,
+                              borderRadius: 6,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10.5, fontWeight: '700', color: col }}>
+                              Stage {sIdx + 1}: {st.approver}{' '}
+                              {st.status === 'approved' ? '✓' : st.status === 'rejected' ? '✕' : isCurrent ? '⏳' : ''}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  )}
 
                   <View style={styles.approvalActionRow}>
                     <TouchableOpacity
@@ -2248,16 +2159,16 @@ export function DocumentsScreen({ theme }: DocumentsScreenProps) {
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={[styles.modalConfirmBtn, { backgroundColor: '#059669' }]}
-                onPress={() => {
-                  Alert.alert(
-                    'Official Copy Downloaded',
-                    `Your official certificate copy for "${previewingLetter?.name}" with authorized details is downloaded.`
-                  );
-                  setPreviewingLetter(null);
-                }}
+                style={[
+                  styles.modalConfirmBtn,
+                  { backgroundColor: '#059669', opacity: downloadingDocId ? 0.7 : 1 },
+                ]}
+                disabled={!!downloadingDocId}
+                onPress={() => handleDirectDownloadPdf(previewingLetter)}
               >
-                <Text style={styles.modalConfirmText}>📥 Download PDF</Text>
+                <Text style={styles.modalConfirmText}>
+                  {downloadingDocId ? '⏳ Downloading PDF...' : '📥 Download PDF'}
+                </Text>
               </TouchableOpacity>
             </View>
           </View>

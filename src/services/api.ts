@@ -1,7 +1,7 @@
 // Production backend URL link
 export const BACKEND_URL = 'https://swifthr.shop';
 // Development backend URL link
-// export const BACKEND_URL = 'http://localhost:5000';
+// export const BACKEND_URL = 'https://9940-27-61-59-200.ngrok-free.app';
 
 
 const FETCH_HEADERS = {
@@ -216,6 +216,81 @@ export function getDocumentDownloadUrl(tenantId: string, docId: string, employee
     employeeId,
   });
   return `${BACKEND_URL}/api/documents/download-pdf?${query.toString()}`;
+}
+
+export async function downloadAndSaveDocumentPdf(
+  tenantId: string,
+  docId: string,
+  employeeId: string
+): Promise<{
+  success: boolean;
+  filename?: string;
+  url?: string;
+  savedNatively?: boolean;
+  savedPath?: string;
+  error?: string;
+}> {
+  const { Linking, NativeModules } = require('react-native');
+  const query = new URLSearchParams({
+    tenantId: tenantId || 'superadmin',
+    docId: docId || 'doc-offer',
+    employeeId: employeeId || '',
+    format: 'json',
+  });
+  const apiUrl = `${BACKEND_URL}/api/documents/download-pdf?${query.toString()}`;
+
+  try {
+    const res = await fetch(apiUrl, {
+      method: 'GET',
+      headers: FETCH_HEADERS,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { success: false, error: errText || `Server returned HTTP ${res.status}` };
+    }
+
+    const data = await res.json();
+    const filename = data?.filename || `${docId}.pdf`;
+    const base64 = data?.base64 || '';
+    const s3Url = data?.url || '';
+
+    // 1. Try direct native MediaStore / Downloads folder write if supported by native binary
+    const nativeSaver = NativeModules?.AppVersionModule?.savePdfToDownloads;
+    if (typeof nativeSaver === 'function' && base64) {
+      try {
+        const nativeRes = await nativeSaver(base64, filename);
+        if (nativeRes?.saved) {
+          return {
+            success: true,
+            filename,
+            url: s3Url,
+            savedNatively: true,
+            savedPath: nativeRes.path || `Downloads/${filename}`,
+          };
+        }
+      } catch (nativeErr) {
+        console.warn('[API] Native savePdfToDownloads fallback to S3 download:', nativeErr);
+      }
+    }
+
+    // 2. Direct S3 attachment download via Android system DownloadManager (bypasses ngrok warning & Android 11 canOpenURL block)
+    const targetDownloadUrl = s3Url || getDocumentDownloadUrl(tenantId, docId, employeeId);
+    await Linking.openURL(targetDownloadUrl);
+    return {
+      success: true,
+      filename,
+      url: targetDownloadUrl,
+      savedNatively: false,
+      savedPath: `Downloads/${filename}`,
+    };
+  } catch (err: any) {
+    console.warn('[API] Error in downloadAndSaveDocumentPdf:', err?.message || err);
+    return {
+      success: false,
+      error: err?.message || 'Could not download PDF document',
+    };
+  }
 }
 
 export function getWebSocketUrl(): string {

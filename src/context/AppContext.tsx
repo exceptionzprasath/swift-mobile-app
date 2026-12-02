@@ -210,7 +210,13 @@ export interface PredefinedRole {
 }
 
 export interface ApprovalStep {
+  id?: string;
   approver: string;
+  approverEmployeeId?: string | null;
+  approverEmployeeIds?: string[];
+  roleType?: string;
+  category?: string;
+  order?: number;
   status: "pending" | "approved" | "rejected";
   comment?: string;
   actedAt?: string;
@@ -221,6 +227,7 @@ export interface DocRequest {
   id: string;
   tenantId?: string;
   letterKey: string;
+  digitalDocId?: string;
   letterTitle: string;
   employeeId: string;
   employeeName?: string;
@@ -228,6 +235,8 @@ export interface DocRequest {
   format?: "pdf" | "docx";
   requestedBy: string;
   requestedAt: string;
+  approvalMode?: "sequential" | "all_must_approve" | "any_one";
+  canBeDownloaded?: boolean;
   steps: ApprovalStep[];
   currentStep: number;
   status: "pending" | "approved" | "rejected";
@@ -520,7 +529,14 @@ export interface AppContextType {
   actOnDocStep: (requestId: string, action: 'approve' | 'reject', comment?: string) => Promise<boolean>;
   forwardDocStep: (requestId: string, toRole: string, comment?: string) => Promise<boolean>;
   acceptDocument: (requestId: string, signatureDataUrl?: string) => Promise<boolean>;
-  requestDocument: (params: { letterKey: string; letterTitle: string; note?: string; approvalChain?: string[] }) => Promise<boolean>;
+  requestDocument: (params: {
+    letterKey: string;
+    letterTitle: string;
+    note?: string;
+    approvalChain?: string[];
+    approvalMode?: 'sequential' | 'all_must_approve' | 'any_one';
+    approvers?: any[];
+  }) => Promise<boolean>;
   uploadEmployeeDocument: (doc: { type: string; name: string; dataUrl?: string; files?: string[] }) => Promise<boolean>;
   signCompanyDocument: (docCode: string, docTitle: string, signatureText: string, signatureDataUrl?: string) => Promise<boolean>;
   deleteEmployeeDocument: (docId: string) => Promise<boolean>;
@@ -1566,7 +1582,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       : null);
 
-  const canApproveDocuments = !!userRole?.permissions?.documentsApproval || currentUser?.roleName === 'CEO / Super Admin';
+  const isAssignedDocApprover = React.useMemo(() => {
+    if (!currentUser) return false;
+    const uId = currentUser.id;
+    const uName = (currentUser.name || '').toLowerCase().trim();
+    const uDesig = (currentUser.designation || '').toLowerCase().trim();
+    const uRole = (userRole?.name || '').toLowerCase().trim();
+
+    const matchesStep = (s: any) => {
+      if (!s) return false;
+      if (uId && s.approverEmployeeId && s.approverEmployeeId === uId) return true;
+      if (uId && Array.isArray(s.approverEmployeeIds) && s.approverEmployeeIds.includes(uId)) return true;
+      const label = (s.approver || s.approverRoleOrName || '').toLowerCase().trim();
+      const rType = (s.roleType || '').toLowerCase().trim();
+      if (uName && (label === uName || label.startsWith(uName + ' (') || label.includes(uName))) return true;
+      if (uRole && (label === uRole || rType === uRole)) return true;
+      if (uDesig && (label === uDesig || rType === uDesig)) return true;
+      return false;
+    };
+
+    const inPendingReqs = (docRequests || []).some(
+      (r) => r.status === 'pending' && Array.isArray(r.steps) && r.steps.some((s) => s.status === 'pending' && matchesStep(s))
+    );
+    if (inPendingReqs) return true;
+
+    const digitalDocs = companyConfig?.digitalDocs || [];
+    const inTemplates = Array.isArray(digitalDocs) && digitalDocs.some(
+      (d: any) => d.approvalRequired && Array.isArray(d.approvers) && d.approvers.some((s: any) => matchesStep(s))
+    );
+    return inTemplates;
+  }, [currentUser, userRole, docRequests, companyConfig]);
+
+  const canApproveDocuments =
+    !!userRole?.permissions?.documentsApproval ||
+    currentUser?.roleName === 'CEO / Super Admin' ||
+    isAssignedDocApprover;
   const canApproveLeaves = !!userRole?.permissions?.leaveApproval || currentUser?.roleName === 'CEO / Super Admin';
 
   const actOnLeave = async (
@@ -1821,6 +1871,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     letterTitle: string;
     note?: string;
     approvalChain?: string[];
+    approvalMode?: 'sequential' | 'all_must_approve' | 'any_one';
+    approvers?: any[];
   }): Promise<boolean> => {
     if (!currentUser) return false;
     try {
@@ -1838,6 +1890,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           requestedBy: currentUser.name,
           note: params.note || '',
           approvalChain: params.approvalChain || ['HR Manager'],
+          approvalMode: params.approvalMode || 'sequential',
+          approvers: params.approvers || undefined,
         }),
       });
       if (!res.ok) {
