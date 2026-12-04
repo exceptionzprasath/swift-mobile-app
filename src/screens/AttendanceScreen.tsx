@@ -24,7 +24,7 @@ import { Icon } from '../components/Icon';
 import { FaceRegistrationModal } from '../components/FaceRegistrationModal';
 import { useAppContext } from '../context/AppContext';
 import { verifyOfficeWifiBSSID } from '../services/api';
-import { resolveEmployeeShift } from '../utils/shiftResolver';
+import { resolveEmployeeShift, isShiftWorkingDay } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 const GOOGLE_MAPS_API_KEY = "AIzaSyAs3nkKoCsndZiXeV6oh0PvRLL7FpMiZ4k";
@@ -198,12 +198,23 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   const halfDayLoginTimeStr = resolvedShift.halfDayLoginTime;
 
   const isRosterWeeklyOff = useMemo(() => {
+    const todayDayOfWeek = new Date().getDay();
+    const shiftList = companyConfig?.shifts || [];
+    const empShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
+    const isShiftDayWorking = isShiftWorkingDay(empShift, todayDayOfWeek);
+
     if (todayRoster) {
       const shiftIdLow = (todayRoster.shiftId || '').toLowerCase();
       const shiftNameLow = (todayRoster.shiftName || '').toLowerCase();
-      return shiftIdLow === 'off' || shiftIdLow === 'wo' || shiftNameLow.includes('off') || shiftNameLow.includes('weekly');
+      const isOff = shiftIdLow === 'off' || shiftIdLow === 'wo' || shiftNameLow.includes('off') || shiftNameLow.includes('weekly');
+      if (isOff && todayDayOfWeek === 6 && isShiftDayWorking && (!todayRoster.shiftName || todayRoster.shiftName === 'Weekly Off')) {
+        return false;
+      }
+      return isOff;
     }
-    const todayDayOfWeek = new Date().getDay();
+    if (!isShiftDayWorking) {
+      return true;
+    }
     const weekdayName = new Date().toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
     if (currentUser?.weeklyOff && currentUser.weeklyOff.toLowerCase().includes(weekdayName)) {
       return true;
@@ -780,7 +791,11 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
         }
         return false;
       });
-      const isWeekoff = rosterEntry?.shiftId === 'off' || (!rosterEntry && (dayOfWeek === 0));
+      const shiftList = companyConfig?.shifts || [];
+      const empShiftObj = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
+      const isWeekoff = rosterEntry
+        ? (rosterEntry.shiftId === 'off' && !(dayOfWeek === 6 && isShiftWorkingDay(empShiftObj, 6) && (!rosterEntry.shiftName || rosterEntry.shiftName === 'Weekly Off')))
+        : !isShiftWorkingDay(empShiftObj, dayOfWeek);
       const shiftName = rosterEntry?.shiftName || assignedShift.name || 'General Shift 4.30';
       const shiftStart = rosterEntry?.shiftStart || assignedShift.start || '09:00';
       const shiftEnd = rosterEntry?.shiftEnd || assignedShift.end || '16:30';

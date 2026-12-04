@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef } from 'r
 import { AppState, AppStateStatus, Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { fetchInitialState, mutateTable, verifyFace, registerFace, uploadFile, checkEmployeeStatus, BACKEND_URL } from '../services/api';
-import { resolveEmployeeShift } from '../utils/shiftResolver';
+import { resolveEmployeeShift, isShiftWorkingDay } from '../utils/shiftResolver';
 
 const AUTH_USER_KEY = '@swift_auth_user';
 const AUTH_TENANT_KEY = '@swift_tenant_id';
@@ -997,10 +997,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       (r) => (r.employeeId === empId || r.empCode === currentUser?.empCode) && (r.date === localToday || r.date === todayStr)
     );
 
-    const dayOfWeek = d.getDay(); // 0 is Sunday, 6 is Saturday
+    const dayOfWeek = d.getDay(); // 0=Sun..6=Sat
     const shiftList = companyConfig?.shifts || [];
     const empShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
-    const isShiftSatWorking = empShift?.isSaturdayWorking !== false;
+    const isShiftDayWorking = isShiftWorkingDay(empShift, dayOfWeek);
 
     // 1. Check if today is a designated Weekly Off or Holiday
     let isRosterWeeklyOff =
@@ -1008,7 +1008,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       todayRoster?.shiftName === 'Weekly Off' ||
       todayRoster?.shiftName?.toLowerCase().includes('off');
 
-    if (dayOfWeek === 6 && isShiftSatWorking && (todayRoster?.shiftName === 'Weekly Off' || !todayRoster?.shiftName)) {
+    if (dayOfWeek === 6 && isShiftDayWorking && (todayRoster?.shiftName === 'Weekly Off' || !todayRoster?.shiftName)) {
       isRosterWeeklyOff = false;
     }
 
@@ -1018,22 +1018,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
     const isHoliday = Boolean(matchedHoliday);
 
-    // 3. Check regular weekly off (Sunday / Saturday / Profile weekly off)
+    // 3. Check regular weekly off from Shift 7-day working schedule or explicit roster
     const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const currentDayName = dayNames[dayOfWeek];
 
-    const weeklyOffList = Array.isArray(currentUser?.attendanceProfile?.weeklyOff)
-      ? currentUser.attendanceProfile.weeklyOff
-      : typeof currentUser?.weeklyOff === 'string'
-      ? currentUser.weeklyOff.split(',').map((s: string) => s.trim())
-      : ['Sunday'];
-
-    const isProfileWeeklyOff = weeklyOffList.some(
-      (w: string) => w.toLowerCase() === currentDayName.toLowerCase() && !(dayOfWeek === 6 && isShiftSatWorking)
-    );
-
-    const isShiftSunOff = dayOfWeek === 0;
-    const isWeeklyOff = isRosterWeeklyOff || isProfileWeeklyOff || isShiftSunOff;
+    const isShiftWeeklyOff = !todayRoster && !isShiftDayWorking;
+    const isWeeklyOff = isRosterWeeklyOff || isShiftWeeklyOff;
     const isRestDay = isWeeklyOff || isHoliday;
 
     // 4. Verify employee authorization for Rest Day Work Attendance
