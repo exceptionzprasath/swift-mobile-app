@@ -1,3 +1,19 @@
+export function getShiftWorkingDays(shift?: any): number[] {
+  if (Array.isArray(shift?.workingDays)) {
+    return Array.from(
+      new Set(shift.workingDays.filter((d: any) => Number.isInteger(d) && d >= 0 && d <= 6))
+    ).sort((a: any, b: any) => a - b) as number[];
+  }
+  const days = [1, 2, 3, 4, 5];
+  if (shift?.isSaturdayWorking !== false) days.push(6);
+  if (Boolean(shift?.isSundayWorking)) days.push(0);
+  return days.sort((a, b) => a - b);
+}
+
+export function isShiftWorkingDay(shift: any, dayOfWeek: number): boolean {
+  return getShiftWorkingDays(shift).includes(dayOfWeek);
+}
+
 export interface ResolvedShift {
   id: string;
   name: string;
@@ -50,7 +66,7 @@ export function resolveEmployeeShift(
   const baseShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
   const isSatWorkingException =
     targetDay === 6 &&
-    baseShift?.isSaturdayWorking !== false &&
+    isShiftWorkingDay(baseShift, 6) &&
     effectiveShiftId === 'off' &&
     (!todayRoster?.shiftName || todayRoster?.shiftName === 'Weekly Off');
 

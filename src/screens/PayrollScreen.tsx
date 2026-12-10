@@ -18,6 +18,7 @@ import { Icon } from '../components/Icon';
 import { useAppContext } from '../context/AppContext';
 import { BACKEND_URL, uploadFile } from '../services/api';
 import { generatePayslipHtml, utf8ToBase64 } from '../services/pdfService';
+import { isShiftWorkingDay } from '../utils/shiftResolver';
 
 interface PayrollScreenProps {
   theme: ThemeColors;
@@ -243,8 +244,26 @@ export function PayrollScreen({ theme }: PayrollScreenProps) {
     }
 
     // Dynamic real-time calculation based on currentUser & attendance
-    const wd = companyConfig?.workingDaysPerMonth || 26;
     const monthPrefix = selectedMonthObj.key;
+    const [mYear, mMonth] = monthPrefix.split('-').map(Number);
+    const totalDaysInSelectedMonth = new Date(mYear, mMonth, 0).getDate();
+    const shiftList = companyConfig?.shifts || [];
+    const empShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList[0];
+
+    const weekOffDateSet = new Set<string>();
+    for (let dayNum = 1; dayNum <= totalDaysInSelectedMonth; dayNum++) {
+      const ds = `${mYear}-${String(mMonth).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+      const dow = new Date(mYear, mMonth - 1, dayNum).getDay();
+      if (!isShiftWorkingDay(empShift, dow)) {
+        weekOffDateSet.add(ds);
+      }
+    }
+    const holidayDatesInMonth = (holidays || [])
+      .filter((h: any) => h.date && h.date.startsWith(monthPrefix) && h.status !== 'inactive')
+      .map((h: any) => h.date);
+    const includeWeekOffSalary = Boolean(companyConfig?.includeWeekOffSalary ?? companyConfig?.includeSundaySalary);
+    const includeHolidaySalary = Boolean(companyConfig?.includeHolidaySalary);
+
     const userMonthAttendance = (attendance || []).filter(
       (a) =>
         (a.employeeId === currentUser?.id || a.employeeName === currentUser?.name) &&
@@ -255,7 +274,17 @@ export function PayrollScreen({ theme }: PayrollScreenProps) {
     const presentDays = userMonthAttendance.filter((a) => a.status === 'present').length;
     const halfDays = userMonthAttendance.filter((a) => a.status === 'halfday' || (a.status as string) === 'half-day').length;
     const leaveDays = userMonthAttendance.filter((a) => (a.status as string) === 'leave').length;
-    const daysWorked = presentDays + halfDays * 0.5 + leaveDays;
+    const baseWorkedDays = presentDays + halfDays * 0.5 + leaveDays;
+    const weekOffCredit = includeWeekOffSalary && baseWorkedDays > 0 ? weekOffDateSet.size : 0;
+    const dedupHolidayCount = includeWeekOffSalary
+      ? holidayDatesInMonth.filter((d: string) => !weekOffDateSet.has(d)).length
+      : holidayDatesInMonth.length;
+    const holidayCredit = includeHolidaySalary && baseWorkedDays > 0 ? dedupHolidayCount : 0;
+
+    const wd = includeWeekOffSalary
+      ? totalDaysInSelectedMonth
+      : (empShift?.workingDaysPerMonth ?? companyConfig?.workingDaysPerMonth ?? Math.max(1, totalDaysInSelectedMonth - weekOffDateSet.size));
+    const daysWorked = baseWorkedDays + weekOffCredit + holidayCredit;
     const prorateFactor = wd > 0 ? daysWorked / wd : 1;
 
     const fixedGross = currentUser?.fixedSalary ?? currentUser?.basic ?? 0;
@@ -354,7 +383,7 @@ export function PayrollScreen({ theme }: PayrollScreenProps) {
       extraDeductions: [],
       isProcessed: false,
     };
-  }, [processedPayroll, currentUser, selectedMonthObj, attendance, companyConfig, requests]);
+  }, [processedPayroll, currentUser, selectedMonthObj, attendance, companyConfig, requests, holidays]);
 
   // Helper to normalize relative or absolute media URLs
   const normalizeMediaUrl = (url: string | undefined | null): string | null => {
@@ -1237,7 +1266,7 @@ export function PayrollScreen({ theme }: PayrollScreenProps) {
                     {/* Tile 2: Pay Days (Sky) */}
                     <View style={[styles.attTile, styles.attTileSky]}>
                       <Text style={[styles.attTileLabel, { color: '#0369a1' }]}>Pay Days</Text>
-                      <Text style={[styles.attTileValBold, { color: '#0369a1' }]}>{workingDaysCount}</Text>
+                      <Text style={[styles.attTileValBold, { color: '#0369a1' }]}>{payrollComputation.daysWorked}</Text>
                     </View>
 
                     {/* Tile 3: Present (Emerald) */}
