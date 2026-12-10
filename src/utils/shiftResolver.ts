@@ -9,13 +9,19 @@ export interface ResolvedShift {
   halfDayLoginTime: string;
   isFlexibleGrace: boolean;
   isFromRoster: boolean;
+  isOff?: boolean;
+  date?: string;
   displayText: string;
   graceDisplayText: string;
 }
 
+export function getLocalDateStr(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 /**
- * Resolves the active shift for an employee by evaluating:
- * 1. Today's assigned Roster schedule (highest priority)
+ * Resolves the active shift for an employee for a given date (defaults to today) by evaluating:
+ * 1. Assigned Shift Roster schedule for that date (highest priority)
  * 2. The employee's assigned shiftId matched against company configured shifts
  * 3. The employee's profile shift string / timings
  * 4. Company default shift or General Shift fallback
@@ -23,26 +29,61 @@ export interface ResolvedShift {
 export function resolveEmployeeShift(
   currentUser: any,
   companyConfig: any,
-  roster: any[] = []
+  roster: any[] = [],
+  targetDateStr?: string
 ): ResolvedShift {
   const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
-  const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const localToday = targetDateStr || getLocalDateStr(now);
+  const targetDay = new Date(`${localToday}T12:00:00`).getDay();
 
   const todayRoster = (roster || []).find(
     (r: any) =>
       (r.employeeId === currentUser?.id ||
         (currentUser?.empCode && (r.empCode === currentUser.empCode || r.employeeId === currentUser.empCode)) ||
-        (currentUser?.name && r.employeeName === currentUser.name)) &&
-      (r.date === todayStr || r.date === localToday)
+        (currentUser?.name && r.employeeName && r.employeeName.trim().toLowerCase() === currentUser.name.trim().toLowerCase())) &&
+      r.date === localToday
   );
 
   const shiftList: any[] = companyConfig?.shifts || [];
   let effectiveShiftId = todayRoster?.shiftId || currentUser?.shiftId || 'gen';
 
   const baseShift = shiftList.find((s: any) => s.id === currentUser?.shiftId) || shiftList.find((s: any) => s.id === 'gen') || shiftList[0];
-  if (now.getDay() === 6 && baseShift?.isSaturdayWorking !== false && effectiveShiftId === 'off' && (!todayRoster?.shiftName || todayRoster?.shiftName === 'Weekly Off')) {
+  const isSatWorkingException =
+    targetDay === 6 &&
+    baseShift?.isSaturdayWorking !== false &&
+    effectiveShiftId === 'off' &&
+    (!todayRoster?.shiftName || todayRoster?.shiftName === 'Weekly Off');
+
+  if (isSatWorkingException) {
     effectiveShiftId = baseShift?.id || 'gen';
+  }
+
+  const isOff =
+    !isSatWorkingException &&
+    Boolean(
+      todayRoster &&
+        (todayRoster.shiftId === 'off' ||
+          String(todayRoster.shiftName || '').toLowerCase().includes('off') ||
+          todayRoster.isWeeklyOff === true)
+    );
+
+  if (isOff) {
+    return {
+      id: 'off',
+      name: 'Weekly Off',
+      start: '',
+      end: '',
+      graceTime: '15',
+      afternoonGraceTime: '15',
+      allowHalfDayLogin: true,
+      halfDayLoginTime: '12:00',
+      isFlexibleGrace: false,
+      isFromRoster: Boolean(todayRoster),
+      isOff: true,
+      date: localToday,
+      displayText: 'Weekly Off',
+      graceDisplayText: 'No punch required (Weekly Off)',
+    };
   }
 
   // 1. Match against configured shifts
@@ -107,7 +148,8 @@ export function resolveEmployeeShift(
   const halfDayLoginTime =
     todayRoster?.halfDayLoginTime || matchedShift?.halfDayLoginTime || currentUser?.halfDayLoginTime || '12:00';
 
-  const displayText = `${name} Shift (${start} - ${end})`;
+  const formattedShiftName = /shift/i.test(name) ? name : `${name} Shift`;
+  const displayText = `${formattedShiftName} (${start} - ${end})`;
   const graceDisplayText = isFlexibleGrace
     ? 'Flexible (Always)'
     : `${rawGrace} mins (Morning) • ${afternoonGraceTime} mins (Afternoon)`;
@@ -123,6 +165,8 @@ export function resolveEmployeeShift(
     halfDayLoginTime,
     isFlexibleGrace,
     isFromRoster: Boolean(todayRoster),
+    isOff: false,
+    date: localToday,
     displayText,
     graceDisplayText,
   };

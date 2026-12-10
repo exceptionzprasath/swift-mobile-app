@@ -22,9 +22,10 @@ import { NetworkInfo } from 'react-native-network-info';
 import { ThemeColors, SHADOWS } from '../theme/colors';
 import { Icon } from '../components/Icon';
 import { FaceRegistrationModal } from '../components/FaceRegistrationModal';
-import { useAppContext } from '../context/AppContext';
+import { useAppContext, isLeavePolicyEnabled } from '../context/AppContext';
 import { verifyOfficeWifiBSSID } from '../services/api';
 import { resolveEmployeeShift } from '../utils/shiftResolver';
+import { evaluateMobileBridgedHolidays } from '../utils/holidayLeave';
 
 const { width } = Dimensions.get('window');
 const GOOGLE_MAPS_API_KEY = "AIzaSyAs3nkKoCsndZiXeV6oh0PvRLL7FpMiZ4k";
@@ -101,7 +102,7 @@ interface AttendanceScreenProps {
 }
 
 export function AttendanceScreen({ theme }: AttendanceScreenProps) {
-  const { currentUser, clockIn, clockOut, attendance, isClockedIn, companyConfig, refreshData, roster, holidays = [], leaves = [], applyLeave } = useAppContext();
+  const { currentUser, clockIn, clockOut, attendance, isClockedIn, companyConfig, refreshData, roster, holidays = [], leaves = [], applyLeave, applyUnifiedRequest } = useAppContext();
   const [activeTab, setActiveTab] = useState<'punch' | 'calendar'>('punch');
   const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
   const [refreshing, setRefreshing] = useState(false);
@@ -109,7 +110,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   const [selectedYear, setSelectedYear] = useState<number>(new Date().getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(new Date().getMonth());
   const [selectedDayDetails, setSelectedDayDetails] = useState<any | null>(null);
-  const [applyModalType, setApplyModalType] = useState<'leave' | 'onduty' | 'permission' | null>(null);
+  const [applyModalType, setApplyModalType] = useState<'leave' | 'onduty' | 'permission' | 'regularization' | null>(null);
   const [applyForm, setApplyForm] = useState({
     category: 'Casual Leave',
     startDate: new Date().toISOString().slice(0, 10),
@@ -119,6 +120,10 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     permDate: new Date().toISOString().slice(0, 10),
     permHours: '1',
     odType: 'On Duty',
+    regDate: new Date().toISOString().slice(0, 10),
+    regCheckIn: '09:00',
+    regCheckOut: '18:00',
+    regType: 'Missing Punch Correction',
   });
   const [applyLoading, setApplyLoading] = useState(false);
 
@@ -752,6 +757,19 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   const daysInSelectedMonthCount = new Date(selectedYear, selectedMonth + 1, 0).getDate();
   const firstDayOfWeek = new Date(selectedYear, selectedMonth, 1).getDay();
 
+  const bridgedHolidayMap = useMemo(
+    () =>
+      evaluateMobileBridgedHolidays({
+        companyConfig,
+        user: currentUser,
+        leaves,
+        holidays,
+        roster,
+        includePending: false,
+      }).bridgedDates,
+    [companyConfig, currentUser, leaves, holidays, roster]
+  );
+
   const monthDaysList = useMemo(() => {
     const todayStr = `${todayYearNum}-${String(todayMonthNum + 1).padStart(2, '0')}-${String(todayDateNum).padStart(2, '0')}`;
     return Array.from({ length: daysInSelectedMonthCount }, (_, i) => {
@@ -797,10 +815,24 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       let isEarlyCheckout = false;
       let earlyCheckoutMins = 0;
 
-      const rawIn = existingRec?.clockIn || existingRec?.checkIn;
-      const rawOut = existingRec?.clockOut || existingRec?.checkOut;
+      const rawPunches =
+        existingRec && Array.isArray((existingRec as any).punches)
+          ? ((existingRec as any).punches as string[]).filter(Boolean)
+          : [];
+      const useFirstLastMobile = Boolean((companyConfig as any)?.firstInLastOutEnabled) && rawPunches.length >= 2;
+      const rawIn = !existingRec
+        ? undefined
+        : useFirstLastMobile
+        ? rawPunches[0]
+        : existingRec.clockIn || existingRec.checkIn;
+      const rawOut = !existingRec
+        ? undefined
+        : useFirstLastMobile
+        ? rawPunches[rawPunches.length - 1]
+        : existingRec.clockOut || existingRec.checkOut;
+      const bridgedEntry = !rawIn ? bridgedHolidayMap.get(dateStr) : undefined;
 
-      if (rawIn) {
+      if (existingRec && rawIn) {
         inMins = parseTimeToMinutes(rawIn);
         const inFmt = format12Hour(rawIn);
 
@@ -870,6 +902,8 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
             timingsStr = `${inFmt} - Active`;
           }
         }
+      } else if (bridgedEntry) {
+        timingsStr = `${bridgedEntry.leaveType} (Bridged Holiday)`;
       } else if (leaveEntry) {
         timingsStr = leaveEntry.type || 'On Leave';
       } else if (holidayEntry) {
@@ -883,18 +917,20 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       const isPastDay = dateStr < todayStr;
 
       let primaryStatus: 'weekoff' | 'holiday' | 'leave' | 'absent_late' | 'absent_early' | 'absent_both' | 'absent_unmarked' | 'present' | 'active' | 'none' = 'none';
-      if (isWeekoff) {
+      if (bridgedEntry) {
+        primaryStatus = 'leave';
+      } else if (isWeekoff) {
         primaryStatus = 'weekoff';
       } else if (holidayEntry) {
         primaryStatus = 'holiday';
       } else if (leaveEntry) {
         primaryStatus = 'leave';
+      } else if (existingRec?.regularized || existingRec?.status === 'present') {
+        primaryStatus = 'present';
       } else if (rawIn) {
         const isPostShift = shiftEndMins >= 0 && inMins >= shiftEndMins;
         if (existingRec?.status === 'absent' || isPostShift) {
           primaryStatus = 'absent_unmarked';
-        } else if (existingRec?.status === 'present') {
-          primaryStatus = 'present';
         } else if ((existingRec?.status as any) === 'half-day' || existingRec?.status === 'halfday') {
           primaryStatus = 'absent_late';
         } else if (isLateBeyondGrace) {
@@ -1018,23 +1054,33 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   }, [leaves, currentUser]);
 
   // Dynamic Leave Types from company settings (backend config)
+  const isPaidLeaveEligible = currentUser?.leaveApplyEligible !== false;
   const configuredLeaveTypes = useMemo(() => {
+    if (!isPaidLeaveEligible) {
+      return [{ id: 'lop', name: 'Loss of Pay (LOP)', days: 0, paid: false }];
+    }
     const rawTypes: any[] = companyConfig?.leaveTypes || [];
     const filtered = rawTypes.filter(
       (lt: any) =>
         !lt.name?.toLowerCase().includes('permission') &&
         !lt.name?.toLowerCase().includes('short')
     );
-    const types = filtered.length > 0 ? [...filtered] : [
+    const baseTypes = filtered.length > 0 ? [...filtered] : [
       { id: 'cl', name: 'Casual Leave', days: 12, paid: true },
       { id: 'sl', name: 'Sick Leave', days: 8, paid: true },
       { id: 'el', name: 'Earned Leave', days: 15, paid: true },
     ];
+    const types = baseTypes.filter((lt: any) => {
+      const idOrName = lt.code || lt.id || lt.name || '';
+      const isLop = String(idOrName).toLowerCase().includes('lop') || String(lt.name || '').toLowerCase().includes('loss');
+      if (isLop) return true;
+      return lt.enabled !== false && isLeavePolicyEnabled(companyConfig, idOrName);
+    });
     if (!types.some((t) => t.name?.toLowerCase().includes('loss') || t.name?.toLowerCase().includes('lop'))) {
       types.push({ id: 'lop', name: 'Loss of Pay (LOP)', days: 0, paid: false });
     }
     return types;
-  }, [companyConfig]);
+  }, [companyConfig, isPaidLeaveEligible]);
 
   // Dynamic leave balances from backend settings & approved leave records
   const dynamicLeaveRows = useMemo(() => {
@@ -1159,6 +1205,50 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     if (!applyModalType) return;
     setApplyLoading(true);
     try {
+      if (applyModalType === 'regularization') {
+        if (!applyForm.regDate.trim()) {
+          Alert.alert('Required', 'Please enter the date (YYYY-MM-DD) for regularization.');
+          setApplyLoading(false);
+          return;
+        }
+        if (!applyForm.reason.trim()) {
+          Alert.alert('Required', 'Please provide a reason for your attendance regularization request.');
+          setApplyLoading(false);
+          return;
+        }
+        const regRes = await applyUnifiedRequest({
+          category: 'attendance',
+          workflowId: 'att-missing-punch',
+          type: applyForm.regType || 'Missing Punch Correction',
+          title: `${applyForm.regType || 'Attendance Regularization'}: ${applyForm.regDate.trim()}`,
+          amountOrDays: '1 Day',
+          date: applyForm.regDate.trim(),
+          details: `Date: ${applyForm.regDate.trim()} • Shift Time: ${applyForm.regCheckIn || '09:00'} - ${applyForm.regCheckOut || '18:00'}`,
+          reason: applyForm.reason.trim(),
+          notes: 'Upon approval, attendance will automatically be marked Present. If rejected, it remains Absent.',
+          metadata: {
+            date: applyForm.regDate.trim(),
+            punchDate: applyForm.regDate.trim(),
+            checkIn: applyForm.regCheckIn.trim() || '09:00',
+            checkOut: applyForm.regCheckOut.trim() || '18:00',
+            targetStatus: 'present',
+            regularizationType: applyForm.regType,
+          },
+        });
+        if (regRes.success) {
+          Alert.alert(
+            'Regularization Submitted',
+            `Your request for ${applyForm.regDate.trim()} is pending approval. Attendance will automatically be marked Present if approved (and remain unchanged if rejected).`
+          );
+          setApplyForm((prev) => ({ ...prev, reason: '' }));
+          setApplyModalType(null);
+          refreshData();
+        } else {
+          Alert.alert('Submission Failed', regRes.error || 'Could not submit attendance regularization request.');
+        }
+        return;
+      }
+
       const res = await applyLeave({
         type: applyModalType === 'leave' ? applyForm.category : 'Permission',
         startDate: applyModalType === 'permission' ? applyForm.permDate : applyForm.startDate,
@@ -1537,18 +1627,37 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                   onPress={() => {
                     setApplyForm((prev) => ({
                       ...prev,
-                      category: configuredLeaveTypes[0]?.name || 'Casual Leave',
+                      category: configuredLeaveTypes[0]?.name || 'Loss of Pay (LOP)',
                     }));
                     setApplyModalType('leave');
                   }}
                 >
-                  <Text style={styles.applyBtnText}>Apply Leave</Text>
+                  <Text style={styles.applyBtnText}>
+                    {isPaidLeaveEligible ? 'Apply Leave' : 'Apply LOP Leave'}
+                  </Text>
                 </TouchableOpacity>
+                {isPaidLeaveEligible && (
+                  <TouchableOpacity
+                    style={[styles.applyBtn, { backgroundColor: theme.primary }]}
+                    onPress={() => setApplyModalType('permission')}
+                  >
+                    <Text style={styles.applyBtnText}>Apply Permission</Text>
+                  </TouchableOpacity>
+                )}
                 <TouchableOpacity
-                  style={[styles.applyBtn, { backgroundColor: theme.primary }]}
-                  onPress={() => setApplyModalType('permission')}
+                  style={[styles.applyBtn, { backgroundColor: '#059669' }]}
+                  onPress={() => {
+                    setApplyForm((prev) => ({
+                      ...prev,
+                      regDate: new Date().toISOString().slice(0, 10),
+                      regCheckIn: assignedShift?.start || '09:00',
+                      regCheckOut: assignedShift?.end || '18:00',
+                      reason: '',
+                    }));
+                    setApplyModalType('regularization');
+                  }}
                 >
-                  <Text style={styles.applyBtnText}>Apply Permission</Text>
+                  <Text style={styles.applyBtnText}>Regularize</Text>
                 </TouchableOpacity>
 
               </View>
@@ -1965,8 +2074,31 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
               </View>
             </View>
 
+            {['absent_unmarked', 'absent_late', 'absent_early', 'absent_both'].includes(selectedDayDetails?.primaryStatus) && (
+              <TouchableOpacity
+                style={[styles.modalScanBtn, { backgroundColor: '#059669', marginTop: 14 }]}
+                onPress={() => {
+                  const targetDate = selectedDayDetails.dateStr;
+                  const existingIn = selectedDayDetails.existingRec?.checkIn || selectedDayDetails.existingRec?.clockIn || selectedDayDetails.shiftStart || '09:00';
+                  const existingOut = selectedDayDetails.existingRec?.checkOut || selectedDayDetails.existingRec?.clockOut || selectedDayDetails.shiftEnd || '18:00';
+                  setApplyForm((prev) => ({
+                    ...prev,
+                    regDate: targetDate,
+                    regCheckIn: existingIn,
+                    regCheckOut: existingOut,
+                    regType: 'Missing Punch Correction',
+                    reason: '',
+                  }));
+                  setSelectedDayDetails(null);
+                  setApplyModalType('regularization');
+                }}
+              >
+                <Text style={styles.modalScanBtnText}>Apply Attendance Regularization</Text>
+              </TouchableOpacity>
+            )}
+
             <TouchableOpacity
-              style={[styles.modalScanBtn, { backgroundColor: theme.primary, marginTop: 16 }]}
+              style={[styles.modalScanBtn, { backgroundColor: theme.primary, marginTop: 10 }]}
               onPress={() => setSelectedDayDetails(null)}
             >
               <Text style={styles.modalScanBtnText}>Close</Text>
@@ -1981,7 +2113,11 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
           <View style={[styles.modalContent, { backgroundColor: theme.card, borderColor: theme.cardBorder, maxHeight: '85%' }]}>
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, { color: theme.textPrimary }]}>
-                {applyModalType === 'leave' ? 'Apply Leave' : 'Apply Permission'}
+                {applyModalType === 'leave'
+                  ? 'Apply Leave'
+                  : applyModalType === 'regularization'
+                  ? 'Attendance Regularization'
+                  : 'Apply Permission'}
               </Text>
               <TouchableOpacity onPress={() => setApplyModalType(null)}>
                 <Icon name="cross" size={18} color={theme.textMuted} />
@@ -2067,6 +2203,65 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                       </TouchableOpacity>
                     ))}
                   </View>
+                </>
+              )}
+
+              {applyModalType === 'regularization' && (
+                <>
+                  <Text style={[styles.formLabel, { color: theme.textPrimary }]}>Correction Type</Text>
+                  <View style={styles.categoryPillsRow}>
+                    {['Missing Punch Correction', 'Absent to Present', 'Biometric / Shift Issue'].map((rt) => (
+                      <TouchableOpacity
+                        key={rt}
+                        style={[
+                          styles.catPill,
+                          { backgroundColor: theme.inputBg },
+                          applyForm.regType === rt && { backgroundColor: '#059669' },
+                        ]}
+                        onPress={() => setApplyForm({ ...applyForm, regType: rt })}
+                      >
+                        <Text style={[styles.catPillText, { color: applyForm.regType === rt ? '#ffffff' : theme.textPrimary }]}>
+                          {rt}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  <Text style={[styles.formLabel, { color: theme.textPrimary }]}>Attendance Date (YYYY-MM-DD)</Text>
+                  <TextInput
+                    style={[styles.formInput, { backgroundColor: theme.inputBg, color: theme.textPrimary, borderColor: theme.cardBorder }]}
+                    value={applyForm.regDate}
+                    onChangeText={(t) => setApplyForm({ ...applyForm, regDate: t })}
+                    placeholder="YYYY-MM-DD"
+                    placeholderTextColor={theme.textMuted}
+                  />
+
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.formLabel, { color: theme.textPrimary }]}>Check-In Time</Text>
+                      <TextInput
+                        style={[styles.formInput, { backgroundColor: theme.inputBg, color: theme.textPrimary, borderColor: theme.cardBorder }]}
+                        value={applyForm.regCheckIn}
+                        onChangeText={(t) => setApplyForm({ ...applyForm, regCheckIn: t })}
+                        placeholder="09:00"
+                        placeholderTextColor={theme.textMuted}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.formLabel, { color: theme.textPrimary }]}>Check-Out Time</Text>
+                      <TextInput
+                        style={[styles.formInput, { backgroundColor: theme.inputBg, color: theme.textPrimary, borderColor: theme.cardBorder }]}
+                        value={applyForm.regCheckOut}
+                        onChangeText={(t) => setApplyForm({ ...applyForm, regCheckOut: t })}
+                        placeholder="18:00"
+                        placeholderTextColor={theme.textMuted}
+                      />
+                    </View>
+                  </View>
+
+                  <Text style={{ fontSize: 11, color: '#059669', fontWeight: '600' }}>
+                    Note: Attendance marks Present only after approval. If rejected, it remains Absent.
+                  </Text>
                 </>
               )}
 

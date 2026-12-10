@@ -29,7 +29,7 @@ import { GrievanceScreen } from './src/screens/GrievanceScreen';
 import { RequestsScreen } from './src/screens/RequestsScreen';
 import { ForceUpdateModal } from './src/components/ForceUpdateModal';
 import { checkAppVersion } from './src/services/api';
-import { getAppVersion } from './src/utils/version';
+import { getAppVersion, isVersionOutdated } from './src/utils/version';
 
 const THEME_PALETTE_KEY = '@swift_theme_palette';
 const DARK_MODE_KEY = '@swift_dark_mode';
@@ -62,8 +62,8 @@ function MainAppContent() {
         const serverVer = res.version.trim();
         setLatestVersion(serverVer);
         setUpdateUrl(res.updateUrl || '');
-        if (currentVer !== serverVer) {
-          console.log(`[VersionCheck] Mandatory update required: installed=${currentVer}, required=${serverVer}`);
+        if (isVersionOutdated(currentVer, serverVer)) {
+          console.log(`[VersionCheck] Mandatory update required: installed=${currentVer} < required=${serverVer}`);
           setUpdateRequired(true);
         } else {
           setUpdateRequired(false);

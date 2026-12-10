@@ -21,7 +21,7 @@ import { useAppContext, GrievanceTicket, UnifiedRequestItem } from '../context/A
 
 interface RequestsScreenProps {
   theme: ThemeColors;
-  initialCategory?: 'loan' | 'comp_off' | 'grievance' | 'history';
+  initialCategory?: 'loan' | 'comp_off' | 'attendance' | 'grievance' | 'history';
   onNavigate?: (tab: any) => void;
 }
 
@@ -79,11 +79,18 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
     refreshData,
   } = useAppContext();
 
-  const [activeCategory, setActiveCategory] = useState<'loan' | 'comp_off' | 'grievance' | 'history'>(initialCategory);
+  const [activeCategory, setActiveCategory] = useState<'loan' | 'comp_off' | 'attendance' | 'grievance' | 'history'>(initialCategory);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [historyFilter, setHistoryFilter] = useState<'all' | 'loan' | 'comp_off' | 'grievance'>('all');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'loan' | 'comp_off' | 'attendance' | 'grievance'>('all');
   const [historySearch, setHistorySearch] = useState('');
+
+  // Attendance Regularization Form State
+  const [regType, setRegType] = useState('Missing Punch Correction');
+  const [regDate, setRegDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [regCheckIn, setRegCheckIn] = useState('09:00');
+  const [regCheckOut, setRegCheckOut] = useState('18:00');
+  const [regReason, setRegReason] = useState('');
 
   // Dynamically resolve Advance Loan options from Admin Approval Settings
   const dynamicLoanOptions: GrievanceOption[] = useMemo(() => {
@@ -733,6 +740,51 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
     }
   };
 
+  // Handle Attendance Regularization Submission
+  const handleApplyRegularization = async () => {
+    if (!regDate.trim()) {
+      Alert.alert('Required', 'Please enter the date (YYYY-MM-DD) to regularize.');
+      return;
+    }
+    if (!regReason.trim()) {
+      Alert.alert('Required', 'Please provide a reason for your attendance regularization request.');
+      return;
+    }
+
+    setBusy(true);
+    const res = await applyUnifiedRequest({
+      category: 'attendance',
+      workflowId: 'att-missing-punch',
+      type: regType,
+      title: `${regType}: ${regDate.trim()}`,
+      amountOrDays: '1 Day',
+      date: regDate.trim(),
+      details: `Date: ${regDate.trim()} • Shift Time: ${regCheckIn.trim() || '09:00'} - ${regCheckOut.trim() || '18:00'}`,
+      reason: regReason.trim(),
+      notes: 'Attendance marks Present automatically only if approved. If rejected, attendance remains Absent.',
+      metadata: {
+        date: regDate.trim(),
+        punchDate: regDate.trim(),
+        checkIn: regCheckIn.trim() || '09:00',
+        checkOut: regCheckOut.trim() || '18:00',
+        targetStatus: 'present',
+        regularizationType: regType,
+      },
+    });
+    setBusy(false);
+
+    if (res.success) {
+      setRegReason('');
+      Alert.alert(
+        'Regularization Submitted',
+        `Your request for ${regDate.trim()} has been sent for approval. Attendance will mark Present only if approved (and remain Absent if rejected).`
+      );
+      setActiveCategory('history');
+    } else {
+      Alert.alert('Submission Error', res.error || 'Failed to submit attendance regularization request.');
+    }
+  };
+
   // Submit Grievance Handler
   const handleSubmitGrievance = async () => {
     if (!grievanceSubject.trim()) {
@@ -847,6 +899,7 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
 
   const activeLoanRequests = allCombinedRequests.filter((r) => r.category === 'loan');
   const activeCompOffRequests = allCombinedRequests.filter((r) => r.category === 'comp_off');
+  const activeAttendanceRequests = allCombinedRequests.filter((r) => r.category === 'attendance');
 
   return (
     <ScrollView
@@ -866,7 +919,8 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
       </View>
 
       {/* Segmented Category Navigation */}
-      <View style={[styles.tabsContainer, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 16 }}>
+        <View style={[styles.tabsContainer, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, marginBottom: 0 }]}>
         <TouchableOpacity
           style={[styles.tabBtn, activeCategory === 'loan' && [styles.activeTabBtn, { backgroundColor: theme.card }]]}
           onPress={() => setActiveCategory('loan')}
@@ -899,6 +953,24 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
               ]}
             >
               Comp-Off
+            </Text>
+          </View>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.tabBtn, activeCategory === 'attendance' && [styles.activeTabBtn, { backgroundColor: theme.card }]]}
+          onPress={() => setActiveCategory('attendance')}
+        >
+          <View style={styles.tabContentRow}>
+            <Icon name="clock" size={13} color={activeCategory === 'attendance' ? '#0284c7' : theme.textMuted} />
+            <Text
+              style={[
+                styles.tabText,
+                { color: activeCategory === 'attendance' ? '#0284c7' : theme.textMuted },
+                activeCategory === 'attendance' && styles.activeTabText,
+              ]}
+            >
+              Regularize
             </Text>
           </View>
         </TouchableOpacity>
@@ -943,7 +1015,8 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
             )}
           </View>
         </TouchableOpacity>
-      </View>
+        </View>
+      </ScrollView>
 
       {/* ============================================================ */}
       {/* 1. ADVANCE LOAN REQUEST CATEGORY */}
@@ -1487,6 +1560,126 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
       )}
 
       {/* ============================================================ */}
+      {/* 2B. ATTENDANCE REGULARIZATION REQUEST CATEGORY */}
+      {/* ============================================================ */}
+      {activeCategory === 'attendance' && (
+        <View style={styles.section}>
+          <View style={[styles.formCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+            <Text style={[styles.formCardHeading, { color: theme.textPrimary }]}>Apply Attendance Regularization</Text>
+
+            <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Regularization Type:</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll}>
+              {['Missing Punch Correction', 'Absent to Present', 'Biometric / Shift Issue'].map((rt) => (
+                <TouchableOpacity
+                  key={rt}
+                  style={[
+                    styles.purposeChip,
+                    { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
+                    regType === rt && { backgroundColor: '#0284c7', borderColor: '#0284c7' },
+                  ]}
+                  onPress={() => setRegType(rt)}
+                >
+                  <Text
+                    style={[
+                      styles.purposeChipText,
+                      { color: theme.textPrimary },
+                      regType === rt && { color: '#ffffff', fontWeight: '800' },
+                    ]}
+                  >
+                    {rt}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+
+            <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Attendance Date (YYYY-MM-DD):</Text>
+            <TextInput
+              style={[styles.inputField, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, color: theme.textPrimary, marginBottom: 12 }]}
+              value={regDate}
+              onChangeText={setRegDate}
+              placeholder="YYYY-MM-DD"
+              placeholderTextColor={theme.textMuted}
+            />
+
+            <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Check-In Time:</Text>
+                <TextInput
+                  style={[styles.inputField, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, color: theme.textPrimary }]}
+                  value={regCheckIn}
+                  onChangeText={setRegCheckIn}
+                  placeholder="09:00"
+                  placeholderTextColor={theme.textMuted}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Check-Out Time:</Text>
+                <TextInput
+                  style={[styles.inputField, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, color: theme.textPrimary }]}
+                  value={regCheckOut}
+                  onChangeText={setRegCheckOut}
+                  placeholder="18:00"
+                  placeholderTextColor={theme.textMuted}
+                />
+              </View>
+            </View>
+
+            <Text style={[styles.inputLabel, { color: theme.textPrimary }]}>Reason / Justification:</Text>
+            <TextInput
+              style={[styles.textArea, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, color: theme.textPrimary }]}
+              value={regReason}
+              onChangeText={setRegReason}
+              placeholder="Explain why punch was missed or day needs regularization..."
+              placeholderTextColor={theme.textMuted}
+              multiline
+              numberOfLines={3}
+            />
+
+            <View style={[styles.categoryDescBox, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, marginTop: 10, marginBottom: 12 }]}>
+              <Icon name="info" size={13} color="#0284c7" />
+              <Text style={[styles.categoryDescText, { color: theme.textMuted }]}>
+                Attendance is marked Present automatically only if approved. If rejected, the day stays Absent.
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              style={[styles.primaryActionBtn, { backgroundColor: '#0284c7', opacity: busy ? 0.65 : 1 }]}
+              onPress={handleApplyRegularization}
+              disabled={busy}
+            >
+              {busy ? (
+                <ActivityIndicator size="small" color="#ffffff" />
+              ) : (
+                <Text style={styles.primaryActionBtnText}>Submit Regularization Request →</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+
+          {activeAttendanceRequests.length > 0 && (
+            <View style={{ marginTop: 14 }}>
+              <Text style={[styles.subSectionTitle, { color: theme.textPrimary }]}>
+                Recent Regularization Requests ({activeAttendanceRequests.length})
+              </Text>
+              {activeAttendanceRequests.slice(0, 4).map((item) => (
+                <TouchableOpacity
+                  key={item.id}
+                  onPress={() => setInspectRequest(item)}
+                  style={[styles.itemCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}
+                >
+                  <View style={styles.itemHeader}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.itemTitle, { color: theme.textPrimary }]}>{item.title}</Text>
+                      <Text style={[styles.itemDate, { color: theme.textMuted }]}>{item.date} • {item.status}</Text>
+                    </View>
+                  </View>
+                </TouchableOpacity>
+              ))}
+            </View>
+          )}
+        </View>
+      )}
+
+      {/* ============================================================ */}
       {/* 3. GRIEVANCE REQUEST CATEGORY */}
       {/* ============================================================ */}
       {activeCategory === 'grievance' && (
@@ -1729,6 +1922,7 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
               { key: 'all' as const, label: 'All Requests', icon: 'task' as IconName },
               { key: 'loan' as const, label: 'Advance Loans', icon: 'wallet' as IconName },
               { key: 'comp_off' as const, label: 'Comp-Offs', icon: 'coffee' as IconName },
+              { key: 'attendance' as const, label: 'Regularize', icon: 'clock' as IconName },
               { key: 'grievance' as const, label: 'Grievances', icon: 'shield' as IconName },
             ].map((f) => (
               <TouchableOpacity
@@ -1793,7 +1987,7 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
             filteredHistory.map((item) => {
               const isLoan = item.category === 'loan';
               const isCompOff = item.category === 'comp_off';
-              const isGrievance = item.category === 'grievance';
+              const isAttendance = item.category === 'attendance';
 
               return (
                 <TouchableOpacity
@@ -1819,14 +2013,14 @@ export function RequestsScreen({ theme, initialCategory = 'loan', onNavigate }: 
                         style={[
                           styles.categoryTagIcon,
                           {
-                            backgroundColor: isLoan ? '#10b98118' : isCompOff ? '#f59e0b18' : '#dc262618',
+                            backgroundColor: isLoan ? '#10b98118' : isCompOff ? '#f59e0b18' : isAttendance ? '#0284c718' : '#dc262618',
                           },
                         ]}
                       >
                         <Icon
-                          name={isLoan ? 'wallet' : isCompOff ? 'coffee' : 'shield'}
+                          name={isLoan ? 'wallet' : isCompOff ? 'coffee' : isAttendance ? 'clock' : 'shield'}
                           size={16}
-                          color={isLoan ? '#059669' : isCompOff ? '#d97706' : '#dc2626'}
+                          color={isLoan ? '#059669' : isCompOff ? '#d97706' : isAttendance ? '#0284c7' : '#dc2626'}
                         />
                       </View>
                       <View style={{ flex: 1, marginLeft: 8 }}>
@@ -2475,7 +2669,7 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   tabBtn: {
-    flex: 1,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',

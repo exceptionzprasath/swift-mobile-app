@@ -16,7 +16,8 @@ import { ThemeColors } from '../theme/colors';
 import { Icon } from '../components/Icon';
 import Svg, { Circle, G } from 'react-native-svg';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useAppContext, LeaveRequest } from '../context/AppContext';
+import { useAppContext, LeaveRequest, isLeavePolicyEnabled } from '../context/AppContext';
+import { evaluateMobileBridgedHolidays } from '../utils/holidayLeave';
 
 interface LeavesScreenProps {
   theme: ThemeColors;
@@ -189,7 +190,7 @@ interface TimeState {
 }
 
 export function LeavesScreen({ theme }: LeavesScreenProps) {
-  const { leaves, applyLeave, actOnLeave, canApproveLeaves, refreshData, currentUser, companyConfig } = useAppContext();
+  const { leaves, applyLeave, actOnLeave, canApproveLeaves, refreshData, currentUser, companyConfig, holidays = [], roster = [] } = useAppContext();
 
   const [requestType, setRequestType] = useState<'leave' | 'permission'>('leave');
   const [leaveCategory, setLeaveCategory] = useState<string>('Casual');
@@ -306,21 +307,26 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     .filter((l) => l.type.toLowerCase().includes('lop') || l.type.toLowerCase().includes('loss'))
     .reduce((sum, l) => sum + (parseFloat(l.days) || 1), 0);
 
+  const clEnabled = isLeavePolicyEnabled(companyConfig, 'CL');
+  const slEnabled = isLeavePolicyEnabled(companyConfig, 'SL');
+  const elEnabled = isLeavePolicyEnabled(companyConfig, 'EL');
+
   // Custom company-configured leaves (from companyConfig.leaveTypes AND companyConfig.leavePolicies)
   const customConfiguredLeaves = useMemo(() => {
     const standard = ['cl', 'sl', 'el', 'CL', 'SL', 'EL', 'lop', 'LOP'];
+    const policies = (companyConfig as any)?.leavePolicies || {};
     const types: any[] = ((companyConfig as any)?.leaveTypes || []).filter(
       (lt: any) =>
-        lt.isCustom ||
-        (!standard.includes(String(lt.id || '').toLowerCase()) &&
-          !standard.includes(String(lt.code || '').toUpperCase()) &&
-          !String(lt.name || '').toLowerCase().includes('loss') &&
-          !String(lt.name || '').toLowerCase().includes('lop'))
+        lt.enabled !== false &&
+        (lt.isCustom ||
+          (!standard.includes(String(lt.id || '').toLowerCase()) &&
+            !standard.includes(String(lt.code || '').toUpperCase()) &&
+            !String(lt.name || '').toLowerCase().includes('loss') &&
+            !String(lt.name || '').toLowerCase().includes('lop')))
     );
 
-    const policies = (companyConfig as any)?.leavePolicies || {};
     const policyKeys = Object.keys(policies).filter(
-      (k) => !['CL', 'SL', 'EL', 'LOP'].includes(k.toUpperCase())
+      (k) => !['CL', 'SL', 'EL', 'LOP'].includes(k.toUpperCase()) && policies[k]?.enabled !== false
     );
 
     const list: Array<{ id: string; name: string; code: string; days?: number; isCustom: boolean }> = [];
@@ -328,6 +334,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     types.forEach((lt) => {
       const code = String(lt.code || lt.id).toUpperCase();
       const policy = policies[code];
+      if (policy && policy.enabled === false) return;
       list.push({
         id: String(lt.id),
         name: String(lt.name || code),
@@ -450,32 +457,38 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       total: number;
       isLOP?: boolean;
       color: string;
-    }> = [
-      {
+    }> = [];
+
+    if (clEnabled) {
+      list.push({
         key: 'Casual',
         name: 'Casual Leave',
         code: 'CL',
         balance: casualBal,
         total: totalCasual,
         color: theme.primary,
-      },
-      {
+      });
+    }
+    if (slEnabled) {
+      list.push({
         key: 'Sick',
         name: 'Sick Leave',
         code: 'SL',
         balance: sickBal,
         total: totalSick,
         color: theme.warning,
-      },
-      {
+      });
+    }
+    if (elEnabled) {
+      list.push({
         key: 'Earned',
         name: 'Earned Leave',
         code: 'EL',
         balance: earnedBal,
         total: totalEarned,
         color: theme.success,
-      },
-    ];
+      });
+    }
 
     customConfiguredLeaves.forEach((lt: any, idx: number) => {
       const code = String(lt.code || lt.id || 'C').toUpperCase();
@@ -503,8 +516,32 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       });
     }
 
+    if (!isLeaveEligible) {
+      return list.filter((o) => o.isLOP || o.key === 'LOP' || o.code === 'LOP');
+    }
+
     return list;
-  }, [casualBal, sickBal, earnedBal, totalCasual, totalSick, totalEarned, customConfiguredLeaves, theme]);
+  }, [isLeaveEligible, clEnabled, slEnabled, elEnabled, casualBal, sickBal, earnedBal, totalCasual, totalSick, totalEarned, customConfiguredLeaves, theme]);
+
+  // Force LOP-only mode when paid leave eligibility is disabled for employee
+  useEffect(() => {
+    if (!isLeaveEligible) {
+      if (requestType !== 'leave') {
+        setRequestType('leave');
+        tabSlideAnim.setValue(0);
+      }
+      if (leaveCategory !== 'LOP') {
+        setLeaveCategory('LOP');
+      }
+    }
+  }, [isLeaveEligible, requestType, leaveCategory, tabSlideAnim]);
+
+  // Keep leaveCategory pointed to an enabled leave option
+  useEffect(() => {
+    if (allLeaveOptions.length > 0 && !allLeaveOptions.some((o) => o.key === leaveCategory)) {
+      setLeaveCategory(allLeaveOptions[0].key);
+    }
+  }, [allLeaveOptions, leaveCategory]);
 
   const leaveCards = useMemo(() => {
     const list: Array<{
@@ -517,8 +554,10 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       color: string;
       isPermission?: boolean;
       leaveKey?: string;
-    }> = [
-      {
+    }> = [];
+
+    if (clEnabled) {
+      list.push({
         id: 'cl',
         code: 'CL',
         fullName: 'Casual Leave',
@@ -527,8 +566,10 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         total: totalCasual,
         color: theme.primary,
         leaveKey: 'Casual',
-      },
-      {
+      });
+    }
+    if (slEnabled) {
+      list.push({
         id: 'sl',
         code: 'SL',
         fullName: 'Sick Leave',
@@ -537,8 +578,10 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         total: totalSick,
         color: theme.warning,
         leaveKey: 'Sick',
-      },
-      {
+      });
+    }
+    if (elEnabled) {
+      list.push({
         id: 'el',
         code: 'EL',
         fullName: 'Earned Leave',
@@ -547,8 +590,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         total: totalEarned,
         color: theme.success,
         leaveKey: 'Earned',
-      },
-    ];
+      });
+    }
 
     customConfiguredLeaves.forEach((cl, idx) => {
       const bal = getCustomLeaveBalance(cl.name);
@@ -577,12 +620,13 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     });
 
     return list;
-  }, [casualBal, totalCasual, sickBal, totalSick, earnedBal, totalEarned, permBal, totalPermission, permPeriod, customConfiguredLeaves, theme]);
+  }, [clEnabled, slEnabled, elEnabled, casualBal, totalCasual, sickBal, totalSick, earnedBal, totalEarned, permBal, totalPermission, permPeriod, customConfiguredLeaves, theme]);
 
   const totalPaidDaysAvailable = useMemo(() => {
     const customDays = customConfiguredLeaves.reduce((sum, cl) => sum + getCustomLeaveBalance(cl.name).balance, 0);
-    return Math.round((casualBal + sickBal + earnedBal + customDays) * 10) / 10;
-  }, [casualBal, sickBal, earnedBal, customConfiguredLeaves]);
+    const stdDays = (clEnabled ? casualBal : 0) + (slEnabled ? sickBal : 0) + (elEnabled ? earnedBal : 0);
+    return Math.round((stdDays + customDays) * 10) / 10;
+  }, [clEnabled, slEnabled, elEnabled, casualBal, sickBal, earnedBal, customConfiguredLeaves]);
 
   // User storage key for customizable donut leaves
   const DONUT_STORAGE_KEY = `@swift_donut_leaves_${currentUser?.id || 'default'}`;
@@ -619,12 +663,13 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
   }, [leaveCards, visibleDonutIds]);
 
   // Toggle selection for modal checkboxes
+  const minVisibleDonuts = Math.min(2, leaveCards.length);
   const toggleCardSelection = (id: string) => {
     if (tempSelectedIds.includes(id)) {
-      if (tempSelectedIds.length <= 2) {
+      if (tempSelectedIds.length <= minVisibleDonuts) {
         Alert.alert(
-          'Minimum 2 Leaves Required',
-          'You must keep at least 2 leave types visible on your dashboard.'
+          `Minimum ${minVisibleDonuts} Leaves Required`,
+          `You must keep at least ${minVisibleDonuts} leave type(s) visible on your dashboard.`
         );
         return;
       }
@@ -642,8 +687,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
   };
 
   const handleSaveCustomizeDonuts = async () => {
-    if (tempSelectedIds.length < 2 || tempSelectedIds.length > 4) {
-      Alert.alert('Selection Error', 'Please select between 2 and 4 leaves to display.');
+    if (tempSelectedIds.length < minVisibleDonuts || tempSelectedIds.length > 4) {
+      Alert.alert('Selection Error', `Please select between ${minVisibleDonuts} and 4 leaves to display.`);
       return;
     }
     setVisibleDonutIds(tempSelectedIds);
@@ -770,12 +815,52 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
     return diffDays;
   }, [daysInput, leaveDurationType, startDate, endDate]);
 
+  // Evaluate Consecutive Holiday Bridging Rule (if enabled by company admin)
+  const bridgedHolidayPreview = useMemo(() => {
+    if (
+      requestType !== 'leave' ||
+      leaveDurationType === 'half' ||
+      !(companyConfig as any)?.sandwichHolidayLeaveEnabled
+    ) {
+      return { dates: [] as string[], baseDays: calculatedDaysCount, totalDays: calculatedDaysCount };
+    }
+    const baseDays = calculatedDaysCount || 1;
+    const sStr = toISODate(startDate);
+    const eStr = leaveDurationType === 'range' && endDate >= startDate ? toISODate(endDate) : sStr;
+    const previewId = '__mobile_leave_preview__';
+    const previewLeave = {
+      id: previewId,
+      employeeId: currentUser?.id || 'demo-emp-1',
+      employeeName: currentUser?.name,
+      type: `${leaveCategory} Leave`,
+      startDate: sStr,
+      endDate: eStr,
+      days: baseDays,
+      status: 'Pending',
+    };
+    const evalRes = evaluateMobileBridgedHolidays({
+      companyConfig,
+      user: currentUser,
+      leaves: [...leaves, previewLeave],
+      holidays,
+      roster,
+      includePending: true,
+    });
+    const dates = (evalRes.byLeaveId.get(previewId) || []).filter((d) => d < sStr || d > eStr);
+    return {
+      dates,
+      baseDays,
+      totalDays: baseDays + dates.length,
+    };
+  }, [requestType, leaveDurationType, companyConfig, startDate, endDate, calculatedDaysCount, currentUser, leaveCategory, leaves, holidays, roster]);
+
   // For multi-day requests, also check if days requested exceeds balance
   const requestedUnits = requestType === 'permission'
     ? parseFloat(permissionSlotDuration)
-    : calculatedDaysCount || 1;
+    : bridgedHolidayPreview.totalDays || 1;
   const wouldExceedBalance = leaveCategory === 'LOP' ? false : requestedUnits > currentLeaveBalance;
-  const isSubmitDisabled = !isLeaveEligible || isBalanceExhausted || wouldExceedBalance;
+  const canApplyCurrentForm = isLeaveEligible || (requestType === 'leave' && leaveCategory === 'LOP');
+  const isSubmitDisabled = !canApplyCurrentForm || isBalanceExhausted || wouldExceedBalance;
 
   // Open Calendar Picker Modal
   const openCalendar = (target: 'start' | 'end' | 'permission') => {
@@ -867,10 +952,10 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
   // Handle Form Submission
   const handleSubmit = async () => {
-    if (!isLeaveEligible) {
+    if (!isLeaveEligible && (requestType === 'permission' || leaveCategory !== 'LOP')) {
       Alert.alert(
-        'Leave Applications Locked',
-        'Leave applications are currently not enabled for your account by your HR administrator.'
+        'Paid Leaves Restricted',
+        'Paid leaves and short permissions are disabled for your account by HR. You can apply for Loss of Pay (LOP) only.'
       );
       return;
     }
@@ -1005,16 +1090,18 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         );
         typeStr = matched ? `${matched.name} (${(matched.code || matched.id).toUpperCase()})` : `${leaveCategory} Leave`;
       }
-      const numDays = parseFloat(daysInput) || calculatedDaysCount || 1;
-      if (numDays === 0.5) {
+      const baseNumDays = parseFloat(daysInput) || calculatedDaysCount || 1;
+      const effectiveNumDays =
+        leaveDurationType === 'half' ? baseNumDays : baseNumDays + bridgedHolidayPreview.dates.length;
+      if (baseNumDays === 0.5) {
         datesStr = `${formatDate(startDate)} (${halfDaySession})`;
         daysStr = '0.5 Day';
-      } else if (numDays === 1) {
+      } else if (baseNumDays === 1) {
         datesStr = formatDate(startDate);
-        daysStr = '1 Day';
+        daysStr = `${effectiveNumDays} Day${effectiveNumDays > 1 ? 's' : ''}`;
       } else {
         datesStr = `${formatDate(startDate)} - ${formatDate(endDate)}`;
-        daysStr = `${numDays} Days`;
+        daysStr = `${effectiveNumDays} Days`;
       }
     } else {
       const timeWindow = `${formatTimeStr(permStartTime)} - ${formatTimeStr(permEndTime)}`;
@@ -1028,9 +1115,16 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       startDate: datesStr,
       endDate: datesStr,
       days: daysStr,
+      ...(requestType === 'leave' && bridgedHolidayPreview.dates.length > 0
+        ? {
+            baseDays: bridgedHolidayPreview.baseDays,
+            bridgedHolidayDates: bridgedHolidayPreview.dates,
+            bridgedHolidayCount: bridgedHolidayPreview.dates.length,
+          }
+        : {}),
       reason: reason.trim(),
       status: 'Pending',
-    });
+    } as any);
 
     if (!res?.success) {
       Alert.alert(
@@ -1137,7 +1231,11 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                 theme={theme}
                 isSelected={isSelected}
                 onPress={() => {
-                  if (!isLeaveEligible) return;
+                  if (!isLeaveEligible) {
+                    handleSwitchRequestType('leave');
+                    setLeaveCategory('LOP');
+                    return;
+                  }
                   if (item.isPermission) {
                     handleSwitchRequestType('permission');
                   } else {
@@ -1156,12 +1254,12 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
       {/* 2. BOTTOM CARD: Application Form Container with 3x2 Grid (Matching Prototype) */}
       <View style={[styles.formCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
         {!isLeaveEligible && (
-          <View style={[styles.lockedBanner, { backgroundColor: theme.danger + '18', borderColor: theme.danger + '40' }]}>
-            <Icon name="shield" size={20} color={theme.danger} />
+          <View style={[styles.lockedBanner, { backgroundColor: '#f59e0b18', borderColor: '#f59e0b55' }]}>
+            <Icon name="shield" size={20} color="#d97706" />
             <View style={{ flex: 1, marginLeft: 10 }}>
-              <Text style={[styles.lockedTitle, { color: theme.danger }]}>Leave Applications Locked</Text>
+              <Text style={[styles.lockedTitle, { color: '#b45309' }]}>Paid Leaves Restricted — LOP Only Mode</Text>
               <Text style={[styles.lockedSubtitle, { color: theme.textMuted }]}>
-                Your account is not enabled for leave applications by HR. Please contact your HR Manager.
+                Paid leaves and short permissions are disabled for your account. You can apply for Loss of Pay (LOP) only.
               </Text>
             </View>
           </View>
@@ -1175,7 +1273,6 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             {
               backgroundColor: theme.isDark ? 'rgba(255, 255, 255, 0.06)' : theme.inputBg,
               borderColor: theme.cardBorder,
-              opacity: isLeaveEligible ? 1 : 0.6,
             },
           ]}
         >
@@ -1202,8 +1299,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
           <TouchableOpacity
             style={styles.segmentBtn}
-            onPress={() => isLeaveEligible && handleSwitchRequestType('leave')}
-            disabled={!isLeaveEligible}
+            onPress={() => canApplyCurrentForm && handleSwitchRequestType('leave')}
+            disabled={!canApplyCurrentForm}
             activeOpacity={0.8}
           >
             <Text
@@ -1238,7 +1335,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
         {/* 3x2 Selector Grid (Category & Duration Mode Chips from Prototype) */}
         <Animated.View style={{ opacity: tabFadeAnim }}>
           {requestType === 'leave' ? (
-            <View style={{ opacity: isLeaveEligible ? 1 : 0.6 }}>
+            <View style={{ opacity: canApplyCurrentForm ? 1 : 0.6 }}>
               {/* 1. Leave Type Dropdown Field */}
               <View style={styles.fieldContainer}>
                 <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Leave Type</Text>
@@ -1247,8 +1344,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                     styles.dropdownSelector,
                     { backgroundColor: theme.inputBg, borderColor: theme.cardBorder },
                   ]}
-                  onPress={() => isLeaveEligible && setLeaveDropdownVisible(true)}
-                  disabled={!isLeaveEligible}
+                  onPress={() => canApplyCurrentForm && setLeaveDropdownVisible(true)}
+                  disabled={!canApplyCurrentForm}
                   activeOpacity={0.7}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 10 }}>
@@ -1307,7 +1404,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                     }}
                     placeholder="1"
                     placeholderTextColor={theme.textMuted}
-                    editable={isLeaveEligible}
+                    editable={canApplyCurrentForm}
                   />
 
                   {/* Quick Day Preset Pills */}
@@ -1336,7 +1433,7 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                               setEndDate(startDate);
                             }
                           }}
-                          disabled={!isLeaveEligible}
+                          disabled={!canApplyCurrentForm}
                           activeOpacity={0.7}
                         >
                           <Text
@@ -1368,8 +1465,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                           { backgroundColor: theme.inputBg, borderColor: theme.cardBorder, flex: 1 },
                           halfDaySession === session && { backgroundColor: theme.warning, borderColor: theme.warning },
                         ]}
-                        onPress={() => isLeaveEligible && setHalfDaySession(session as any)}
-                        disabled={!isLeaveEligible}
+                        onPress={() => canApplyCurrentForm && setHalfDaySession(session as any)}
+                        disabled={!canApplyCurrentForm}
                       >
                         <Text style={[styles.catText, { color: theme.textMuted }, halfDaySession === session && { color: '#ffffff' }]}>
                           {session}
@@ -1390,8 +1487,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                   <View style={styles.datePickerRow}>
                     <TouchableOpacity
                       style={[styles.dateSelectorBtn, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
-                      onPress={() => isLeaveEligible && openCalendar('start')}
-                      disabled={!isLeaveEligible}
+                      onPress={() => canApplyCurrentForm && openCalendar('start')}
+                      disabled={!canApplyCurrentForm}
                     >
                       <Icon name="calendar" size={16} color={theme.primary} />
                       <View style={{ flex: 1, marginLeft: 8 }}>
@@ -1403,8 +1500,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
                     <TouchableOpacity
                       style={[styles.dateSelectorBtn, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
-                      onPress={() => isLeaveEligible && openCalendar('end')}
-                      disabled={!isLeaveEligible}
+                      onPress={() => canApplyCurrentForm && openCalendar('end')}
+                      disabled={!canApplyCurrentForm}
                     >
                       <Icon name="calendar" size={16} color={theme.primary} />
                       <View style={{ flex: 1, marginLeft: 8 }}>
@@ -1417,8 +1514,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
                 ) : (
                   <TouchableOpacity
                     style={[styles.dateSelectorBtnSingle, { backgroundColor: theme.inputBg, borderColor: theme.cardBorder }]}
-                    onPress={() => isLeaveEligible && openCalendar('start')}
-                    disabled={!isLeaveEligible}
+                    onPress={() => canApplyCurrentForm && openCalendar('start')}
+                    disabled={!canApplyCurrentForm}
                   >
                     <Icon name="calendar" size={18} color={theme.primary} />
                     <View style={{ flex: 1, marginLeft: 10 }}>
@@ -1561,8 +1658,8 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             isSubmitDisabled && { opacity: 0.6 }
           ]}
           placeholder={
-            !isLeaveEligible
-              ? 'Leave applications are currently locked...'
+            !canApplyCurrentForm
+              ? 'Paid leaves & permissions are disabled (LOP only)...'
               : isBalanceExhausted
                 ? 'No leave balance remaining...'
                 : 'Enter detailed reason for manager review...'
@@ -1570,12 +1667,24 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
           placeholderTextColor={theme.textMuted}
           value={reason}
           onChangeText={setReason}
-          editable={isLeaveEligible && !isBalanceExhausted}
+          editable={canApplyCurrentForm && !isBalanceExhausted}
           multiline
         />
 
+        {/* Holiday Bridging Policy Notice */}
+        {requestType === 'leave' && bridgedHolidayPreview.dates.length > 0 && (
+          <View style={{ backgroundColor: '#F59E0B1A', borderWidth: 1, borderColor: '#F59E0B55', borderRadius: 10, padding: 10, marginTop: 8 }}>
+            <Text style={{ color: '#D97706', fontSize: 12, fontWeight: '700' }}>
+              ⚠ Holiday Bridging Rule Active ({bridgedHolidayPreview.baseDays}d + {bridgedHolidayPreview.dates.length} Holiday{bridgedHolidayPreview.dates.length > 1 ? 's' : ''} = {bridgedHolidayPreview.totalDays} Days)
+            </Text>
+            <Text style={{ color: theme.textMuted, fontSize: 11, marginTop: 2 }}>
+              Adjacent holiday date(s) {bridgedHolidayPreview.dates.join(', ')} will also be counted as leave.
+            </Text>
+          </View>
+        )}
+
         {/* Balance warning */}
-        {isLeaveEligible && (isBalanceExhausted || wouldExceedBalance) && (
+        {canApplyCurrentForm && (isBalanceExhausted || wouldExceedBalance) && (
           <View style={{ backgroundColor: '#FF000015', borderRadius: 8, padding: 10, marginTop: 6, marginBottom: 12 }}>
             <Text style={{ color: '#EF4444', fontSize: 12, fontWeight: '600' }}>
               {isBalanceExhausted
@@ -1598,13 +1707,15 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
             activeOpacity={isSubmitDisabled ? 1 : 0.8}
           >
             <Text style={[styles.actionCardBtnTextPrimary, isSubmitDisabled && { color: theme.textMuted }]}>
-              {!isLeaveEligible
-                ? '🔒 Leave Applications Locked by HR'
+              {!canApplyCurrentForm
+                ? '🔒 LOP Leave Only (Paid Disabled)'
                 : isBalanceExhausted
                   ? '🚫 Leave Balance Exhausted'
                   : wouldExceedBalance
                     ? `🚫 Exceeds Balance (${currentLeaveBalance} left)`
-                    : 'Submit Leave Application →'}
+                    : !isLeaveEligible && leaveCategory === 'LOP'
+                      ? 'Submit LOP Leave Application →'
+                      : 'Submit Leave Application →'}
             </Text>
           </TouchableOpacity>
 
@@ -2454,11 +2565,11 @@ export function LeavesScreen({ theme }: LeavesScreenProps) {
 
             <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 380 }}>
               {[
-                { title: 'Casual Leave (CL)', quota: `${totalCasual} Days / Year`, desc: 'For personal needs, family events, or urgent unplanned matters. Requires prior manager approval.' },
-                { title: 'Sick Leave (SL)', quota: `${totalSick} Days / Year`, desc: 'Medical emergencies & recovery. Medical certificate required for 3+ consecutive days.' },
-                { title: 'Earned / Privilege (EL)', quota: `${totalEarned} Days / Year`, desc: 'Accumulated paid annual leaves. Requires minimum 3-5 days advance notice.' },
+                ...(isLeaveEligible && clEnabled ? [{ title: 'Casual Leave (CL)', quota: `${totalCasual} Days / Year`, desc: 'For personal needs, family events, or urgent unplanned matters. Requires prior manager approval.' }] : []),
+                ...(isLeaveEligible && slEnabled ? [{ title: 'Sick Leave (SL)', quota: `${totalSick} Days / Year`, desc: 'Medical emergencies & recovery. Medical certificate required for 3+ consecutive days.' }] : []),
+                ...(isLeaveEligible && elEnabled ? [{ title: 'Earned / Privilege (EL)', quota: `${totalEarned} Days / Year`, desc: 'Accumulated paid annual leaves. Requires minimum 3-5 days advance notice.' }] : []),
                 { title: 'Loss of Pay (LOP)', quota: 'Unpaid Leave', desc: 'Unpaid absence taken when paid leave balances are exhausted or when requested explicitly. Subject to standard manager approval workflow.' },
-                { title: 'Short Permission', quota: `${totalPermission} Hours / ${permPeriod === 'year' ? 'Year' : 'Month'}`, desc: 'Allowed in 1h, 1.5h, or 2h slots for late logins or urgent personal work during shift hours.' },
+                ...(isLeaveEligible ? [{ title: 'Short Permission', quota: `${totalPermission} Hours / ${permPeriod === 'year' ? 'Year' : 'Month'}`, desc: 'Allowed in 1h, 1.5h, or 2h slots for late logins or urgent personal work during shift hours.' }] : []),
               ].map((pol, pIdx) => (
                 <View key={pIdx} style={{ backgroundColor: theme.inputBg, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.cardBorder, marginBottom: 10 }}>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>

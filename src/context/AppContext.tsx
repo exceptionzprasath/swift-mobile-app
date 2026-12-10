@@ -1,8 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { AppState, AppStateStatus, Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { fetchInitialState, mutateTable, verifyFace, registerFace, uploadFile, checkEmployeeStatus, BACKEND_URL } from '../services/api';
-import { resolveEmployeeShift } from '../utils/shiftResolver';
+import { fetchInitialState, fetchEmployeeDailyShift, mutateTable, verifyFace, registerFace, uploadFile, checkEmployeeStatus, BACKEND_URL } from '../services/api';
+import { resolveEmployeeShift, getLocalDateStr, type ResolvedShift } from '../utils/shiftResolver';
 
 const AUTH_USER_KEY = '@swift_auth_user';
 const AUTH_TENANT_KEY = '@swift_tenant_id';
@@ -41,6 +41,7 @@ export interface Employee {
   name: string;
   email: string;
   phone?: string;
+  whatsappNumber?: string;
   department: string;
   designation: string;
   doj?: string;
@@ -281,6 +282,42 @@ export function canRoleApproveDocInApp(
   return true;
 }
 
+/**
+ * Checks whether a leave policy (CL, SL, EL or custom code/name) is currently enabled
+ * for the company. Defaults to true when not explicitly disabled.
+ */
+export function isLeavePolicyEnabled(companyConfig: any, codeOrName: string): boolean {
+  if (!companyConfig) return true;
+  const raw = String(codeOrName || '').trim();
+  if (!raw) return true;
+  const upper = raw.toUpperCase();
+  const lower = raw.toLowerCase();
+
+  let canonical = upper;
+  if (lower.includes('casual') || upper === 'CL') canonical = 'CL';
+  else if (lower.includes('sick') || upper === 'SL') canonical = 'SL';
+  else if (lower.includes('earned') || lower.includes('privilege') || upper === 'EL') canonical = 'EL';
+
+  const matchedType = ((companyConfig?.leaveTypes || []) as any[]).find(
+    (lt) =>
+      String(lt.code || '').trim().toUpperCase() === canonical ||
+      String(lt.id || '').trim().toLowerCase() === canonical.toLowerCase() ||
+      (canonical === 'CL' && String(lt.name || '').toLowerCase().includes('casual')) ||
+      (canonical === 'SL' && String(lt.name || '').toLowerCase().includes('sick')) ||
+      (canonical === 'EL' && String(lt.name || '').toLowerCase().includes('earned')) ||
+      String(lt.name || '').trim().toLowerCase() === lower
+  );
+  if (matchedType && matchedType.enabled === false) return false;
+
+  if (canonical === 'EL') {
+    return companyConfig.elEnabled !== false && companyConfig.elAccrualEnabled !== false;
+  }
+
+  const policy = companyConfig?.leavePolicies?.[canonical];
+  if (policy && policy.enabled === false) return false;
+  return true;
+}
+
 export interface ShiftAssignment {
   id: string;
   tenantId?: string;
@@ -468,6 +505,13 @@ export interface ClockResult {
   similarity?: number;
 }
 
+export interface TodayShiftResult {
+  resolved: ResolvedShift;
+  upcomingRoster: ShiftAssignment[];
+  fetchedAt: string;
+  date: string;
+}
+
 export interface AppContextType {
   tenantId: string;
   isLoggedIn: boolean;
@@ -497,6 +541,7 @@ export interface AppContextType {
   login: (empCodeOrEmail: string, pass: string) => Promise<boolean>;
   logout: () => void;
   refreshData: () => Promise<void>;
+  fetchTodayShiftFromBackend: (dateStr?: string) => Promise<TodayShiftResult | null>;
   clockIn: (photoDataUrl?: string, verificationMethod?: string) => Promise<ClockResult>;
   clockOut: (photoDataUrl?: string, verificationMethod?: string) => Promise<ClockResult>;
   applyLeave: (request: Omit<LeaveRequest, 'id' | 'tenantId' | 'employeeId' | 'employeeName' | 'createdAt'>) => Promise<{ success: boolean; error?: string; code?: string }>;
@@ -822,18 +867,131 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (data?.holidays) setHolidays(data.holidays);
     if (data?.roster) setRoster(data.roster);
     if (data?.requests) setRequests(data.requests);
+    lastSyncDateRef.current = getLocalDateStr();
     setLoading(false);
+  };
+
+  const fetchTodayShiftFromBackend = async (dateStr?: string): Promise<TodayShiftResult | null> => {
+    if (!currentUser) return null;
+    const effectiveTenantId = currentUser?.tenantId || tenantId || 'demo-tenant-1';
+    const targetDate = dateStr || getLocalDateStr();
+
+    const res = await fetchEmployeeDailyShift({
+      tenantId: effectiveTenantId,
+      employeeId: currentUser?.id,
+      empCode: currentUser?.empCode,
+      employeeName: currentUser?.name,
+      date: targetDate,
+    });
+    if (!res) return null;
+
+    if (res.fromEndpoint) {
+      const freshItems: ShiftAssignment[] = [
+        ...(res.rosterEntry ? [res.rosterEntry] : []),
+        ...(Array.isArray(res.upcomingRoster) ? res.upcomingRoster : []),
+      ];
+      if (freshItems.length > 0) {
+        setRoster((prev) => {
+          const filtered = (prev || []).filter(
+            (oldItem) =>
+              !freshItems.some(
+                (fi) =>
+                  fi.id === oldItem.id ||
+                  (fi.date === oldItem.date &&
+                    (fi.employeeId === oldItem.employeeId ||
+                      (fi.empCode && fi.empCode === oldItem.empCode)))
+              )
+          );
+          return [...freshItems, ...filtered];
+        });
+      }
+
+      const resolved: ResolvedShift = {
+        id: res.shiftId || 'gen',
+        name: res.shiftName || 'General',
+        start: res.shiftStart || '',
+        end: res.shiftEnd || '',
+        graceTime: res.graceTime || '15',
+        afternoonGraceTime: res.afternoonGraceTime || '15',
+        allowHalfDayLogin: res.allowHalfDayLogin !== false,
+        halfDayLoginTime: res.halfDayLoginTime || '12:00',
+        isFlexibleGrace: Boolean(res.isFlexibleGrace),
+        isFromRoster: Boolean(res.isFromRoster),
+        isOff: Boolean(res.isWeeklyOff),
+        date: res.date || targetDate,
+        displayText: res.displayText || 'General Shift (09:00 - 18:00)',
+        graceDisplayText: res.graceDisplayText || '15 mins (Morning) • 15 mins (Afternoon)',
+      };
+
+      lastSyncDateRef.current = targetDate;
+      return {
+        resolved,
+        upcomingRoster: Array.isArray(res.upcomingRoster) ? res.upcomingRoster : [],
+        fetchedAt: res.fetchedAt || new Date().toISOString(),
+        date: res.date || targetDate,
+      };
+    }
+
+    if (res.initialState) {
+      const freshRoster: ShiftAssignment[] = Array.isArray(res.initialState.roster)
+        ? res.initialState.roster
+        : roster;
+      if (res.initialState.roster) setRoster(freshRoster);
+
+      const mergedCfg = {
+        ...(companyConfig || {}),
+        ...(res.initialState || {}),
+        ...(res.initialState?.config || {}),
+        ...(res.initialState?.company || {}),
+      };
+      if (res.initialState.config || res.initialState.shifts) {
+        setCompanyConfig(mergedCfg);
+      }
+
+      const resolved = resolveEmployeeShift(currentUser, mergedCfg, freshRoster, targetDate);
+      const upcomingDates: string[] = [];
+      const baseMs = new Date(`${targetDate}T12:00:00`).getTime();
+      for (let i = 0; i < 7; i++) {
+        upcomingDates.push(getLocalDateStr(new Date(baseMs + i * 86400000)));
+      }
+      const upcomingRoster = upcomingDates
+        .map((d) =>
+          freshRoster.find(
+            (r) =>
+              r.date === d &&
+              (r.employeeId === currentUser?.id ||
+                (currentUser?.empCode && (r.empCode === currentUser.empCode || r.employeeId === currentUser.empCode)) ||
+                (currentUser?.name && r.employeeName?.trim().toLowerCase() === currentUser.name.trim().toLowerCase()))
+          )
+        )
+        .filter(Boolean) as ShiftAssignment[];
+
+      lastSyncDateRef.current = targetDate;
+      return {
+        resolved,
+        upcomingRoster,
+        fetchedAt: new Date().toISOString(),
+        date: targetDate,
+      };
+    }
+
+    return null;
   };
 
   useEffect(() => {
     refreshData();
   }, [tenantId]);
 
-  // Check employee active status every time the app comes into the foreground
+  // Check employee active status & refresh daily shift when returning to foreground or crossing midnight
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const lastSyncDateRef = useRef<string>(getLocalDateStr());
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState: AppStateStatus) => {
       if (appStateRef.current.match(/inactive|background/) && nextAppState === 'active') {
+        const currentToday = getLocalDateStr();
+        if (lastSyncDateRef.current !== currentToday) {
+          refreshData().catch(() => {});
+        }
         if (currentUser) {
           checkEmployeeStatus(currentUser.id, currentUser.empCode).then((res) => {
             if (res && res.exists && !res.active) {
@@ -1112,28 +1270,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       lateByMinutes = Math.max(0, currentMins - halfDayMins);
     }
 
-    const newRecord: AttendanceRecord = {
-      id: `att-${empId}-${localToday}`,
-      tenantId: effectiveTenantId,
+    const existing = attendance.find(
+      (a) =>
+        (a.employeeId === empId || (currentUser?.empCode && a.empCode === currentUser.empCode) || (currentUser?.name && a.employeeName === currentUser.name)) &&
+        (a.date === localToday || a.date === utcToday)
+    );
+
+    const priorPunches: string[] = [];
+    if (existing) {
+      if (Array.isArray((existing as any).punches)) {
+        (existing as any).punches.forEach((p: any) => {
+          const t = typeof p === 'string' ? p : p?.time;
+          if (t && !priorPunches.includes(t)) priorPunches.push(t);
+        });
+      }
+      const pIn = existing.checkIn || existing.clockIn;
+      const pOut = existing.checkOut || existing.clockOut;
+      if (pIn && !priorPunches.includes(pIn)) priorPunches.push(pIn);
+      if (pOut && !priorPunches.includes(pOut)) priorPunches.push(pOut);
+    }
+    const mergedPunches = [...priorPunches];
+    if (!mergedPunches.includes(timeStr)) mergedPunches.push(timeStr);
+    const useFirstLast = Boolean((companyConfig as any)?.firstInLastOutEnabled) && mergedPunches.length >= 2;
+    const effectiveClockIn = existing && (useFirstLast || priorPunches.length > 0) ? (mergedPunches[0] || timeStr) : timeStr;
+    const effectiveClockOut = existing && (useFirstLast || mergedPunches.length >= 2) ? mergedPunches[mergedPunches.length - 1] : undefined;
+    const effectiveHours = effectiveClockIn && effectiveClockOut ? calculateHoursWorked(effectiveClockIn, effectiveClockOut) : (existing?.hoursWorked || 0);
+
+    const newRecord: AttendanceRecord & { punches?: string[]; otHours?: number } = {
+      ...(existing || {}),
+      id: existing?.id || `att-${empId}-${localToday}`,
+      tenantId: existing?.tenantId || effectiveTenantId,
       employeeId: empId,
-      employeeName: currentUser?.name || 'Employee',
-      empCode: currentUser?.empCode || empId,
-      department: currentUser?.department || 'General',
-      date: localToday,
-      clockIn: timeStr,
-      checkIn: timeStr,
-      status: computedStatus,
-      punctuality: punctualityTag,
-      lateBy: lateByMinutes,
+      employeeName: currentUser?.name || existing?.employeeName || 'Employee',
+      empCode: currentUser?.empCode || existing?.empCode || empId,
+      department: currentUser?.department || existing?.department || 'General',
+      date: existing?.date || localToday,
+      clockIn: effectiveClockIn,
+      checkIn: effectiveClockIn,
+      ...(effectiveClockOut ? { clockOut: effectiveClockOut, checkOut: effectiveClockOut } : {}),
+      punches: mergedPunches,
+      hoursWorked: effectiveHours,
+      otHours: effectiveHours > 9 ? Math.round((effectiveHours - 9) * 10) / 10 : 0,
+      status: existing ? existing.status : computedStatus,
+      punctuality: existing ? (existing.punctuality || punctualityTag) : punctualityTag,
+      lateBy: existing ? existing.lateBy : lateByMinutes,
       faceVerified: true,
       geofenceVerified: verificationMethod !== 'VERIFIED_VIA_WIFI',
       wifiVerified: verificationMethod === 'VERIFIED_VIA_WIFI',
       verificationMethod: verificationMethod || 'GEOFENCE',
-      photoDataUrl: photoToSave || undefined,
-      checkInPhoto: photoToSave || undefined,
+      photoDataUrl: existing?.photoDataUrl || photoToSave || undefined,
+      checkInPhoto: existing?.checkInPhoto || photoToSave || undefined,
       similarity: faceResult?.similarity || 99.4,
-      isRestDayWork: isRestDay,
-      restDayWorkStatus: isRestDay ? 'pending' : undefined,
+      isRestDayWork: existing?.isRestDayWork ?? isRestDay,
+      restDayWorkStatus: existing?.restDayWorkStatus ?? (isRestDay ? 'pending' : undefined),
     };
 
     setAttendance((prev) => {
@@ -1183,11 +1372,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         (a.date === localToday || a.date === utcToday)
     );
 
-    let updated: AttendanceRecord;
+    let updated: AttendanceRecord & { punches?: string[] };
     if (existingIndex !== -1) {
       const existing = attendance[existingIndex];
-      const checkInTime = existing.checkIn || existing.clockIn || timeStr;
-      const hours = calculateHoursWorked(checkInTime, timeStr);
+      const priorPunches: string[] = [];
+      if (Array.isArray((existing as any).punches)) {
+        (existing as any).punches.forEach((p: any) => {
+          const t = typeof p === 'string' ? p : p?.time;
+          if (t && !priorPunches.includes(t)) priorPunches.push(t);
+        });
+      }
+      const prevIn = existing.checkIn || existing.clockIn;
+      const prevOut = existing.checkOut || existing.clockOut;
+      if (prevIn && !priorPunches.includes(prevIn)) priorPunches.push(prevIn);
+      if (prevOut && !priorPunches.includes(prevOut)) priorPunches.push(prevOut);
+      const mergedPunches = priorPunches.includes(timeStr) ? priorPunches : [...priorPunches, timeStr];
+
+      const checkInTime = mergedPunches[0] || prevIn || timeStr;
+      const outTime = mergedPunches[mergedPunches.length - 1] || timeStr;
+      const hours = calculateHoursWorked(checkInTime, outTime);
 
       const resolvedShift = resolveEmployeeShift(currentUser, companyConfig, roster);
       const shiftEndStr = resolvedShift.end || '18:00';
@@ -1212,10 +1415,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         employeeName: currentUser?.name || existing.employeeName || 'Employee',
         empCode: currentUser?.empCode || existing.empCode || empId,
         date: existing.date || localToday,
-        clockOut: timeStr,
-        checkOut: timeStr,
+        clockOut: outTime,
+        checkOut: outTime,
         checkIn: checkInTime,
         clockIn: checkInTime,
+        punches: mergedPunches,
         hoursWorked: hours,
         otHours: hours > 9 ? Math.round((hours - 9) * 10) / 10 : 0,
         status: newStatus,
@@ -1318,12 +1522,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const isLopRequest =
       request.type?.toLowerCase().includes('lop') || request.type?.toLowerCase().includes('loss');
 
+    if (currentUser?.leaveApplyEligible === false && !isLopRequest) {
+      return {
+        success: false,
+        code: 'LOP_ONLY_ELIGIBLE',
+        error: 'Paid leaves and permissions are disabled for your account. You can apply for Loss of Pay (LOP) only.',
+      };
+    }
+
     // Balance guard against configured permission types and leave types (bypassed for unpaid LOP)
     const permissionTypes: Array<{ name: string; maxHours: number; period: 'month' | 'year' }> =
       (companyConfig as any)?.permissionTypes || [];
     const isPermissionRequest = request.type?.toLowerCase().includes('permission');
 
     if (!isLopRequest) {
+      if (!isPermissionRequest && !isLeavePolicyEnabled(companyConfig, request.type)) {
+        return {
+          success: false,
+          code: 'LEAVE_TYPE_DISABLED',
+          error: `${request.type} has been disabled by your company administrator and cannot be applied.`,
+        };
+      }
       if (isPermissionRequest && permissionTypes.length > 0) {
         const activePerm = permissionTypes[0];
         const now = new Date();
@@ -2371,6 +2590,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         login,
         logout,
         refreshData,
+        fetchTodayShiftFromBackend,
         clockIn,
         clockOut,
         applyLeave,

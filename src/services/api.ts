@@ -1,7 +1,7 @@
 // Production backend URL link
 export const BACKEND_URL = 'https://swifthr.shop';
 // Development backend URL link
-// export const BACKEND_URL = 'https://9940-27-61-59-200.ngrok-free.app';
+// export const BACKEND_URL = 'https://9f60-2401-4900-6329-ff22-e5b6-c441-ec89-c154.ngrok-free.app';
 
 
 const FETCH_HEADERS = {
@@ -23,6 +23,46 @@ export async function fetchInitialState(tenantId: string) {
     }
   } catch (err: any) {
     console.warn(`[API] Error fetching initial state:`, err?.message || err);
+  }
+  return null;
+}
+
+export async function fetchEmployeeDailyShift(params: {
+  tenantId: string;
+  employeeId?: string;
+  empCode?: string;
+  employeeName?: string;
+  date?: string;
+}) {
+  const { tenantId, employeeId, empCode, employeeName, date } = params;
+  try {
+    const qs = [
+      `tenantId=${encodeURIComponent(tenantId)}`,
+      employeeId ? `employeeId=${encodeURIComponent(employeeId)}` : '',
+      empCode ? `empCode=${encodeURIComponent(empCode)}` : '',
+      employeeName ? `employeeName=${encodeURIComponent(employeeName)}` : '',
+      date ? `date=${encodeURIComponent(date)}` : '',
+    ]
+      .filter(Boolean)
+      .join('&');
+
+    const res = await fetch(`${BACKEND_URL}/api/roster/today-shift?${qs}`, {
+      headers: FETCH_HEADERS,
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.success) {
+        return { ...data, fromEndpoint: true };
+      }
+    }
+  } catch (err: any) {
+    console.warn('[API] today-shift fetch failed, falling back to initial-state:', err?.message || err);
+  }
+
+  // Fallback: fetch full company state directly from backend to refresh Shift Roster
+  const initialState = await fetchInitialState(tenantId);
+  if (initialState) {
+    return { success: true, fromEndpoint: false, initialState };
   }
   return null;
 }

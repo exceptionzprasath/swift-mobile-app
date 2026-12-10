@@ -12,16 +12,17 @@ import {
   Modal,
   TextInput,
   ActivityIndicator,
+  AppState,
 } from 'react-native';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ThemeColors, SHADOWS, COLOR_PALETTES, getPaletteById, PaletteDefinition } from '../theme/colors';
 import { Icon } from '../components/Icon';
 import { ThemePaletteModal } from '../components/ThemePaletteModal';
-import { useAppContext, EmployeeDocument, FamilyMember, EducationEntry, ExperienceEntry, Employee } from '../context/AppContext';
+import { useAppContext, EmployeeDocument, FamilyMember, EducationEntry, ExperienceEntry, Employee, ShiftAssignment } from '../context/AppContext';
 import { calculateProfileCompletion } from '../utils/profileCompletion';
 import { getAppVersion } from '../utils/version';
-import { resolveEmployeeShift } from '../utils/shiftResolver';
+import { resolveEmployeeShift, getLocalDateStr, ResolvedShift } from '../utils/shiftResolver';
 
 const { width } = Dimensions.get('window');
 
@@ -46,11 +47,44 @@ export function ProfileScreen({
   onLogout,
 }: ProfileScreenProps) {
   const insets = useSafeAreaInsets();
-  const { currentUser, employees, companyConfig, roster, refreshData, requests, applyUnifiedRequest, registerEmployeeFace } = useAppContext();
+  const { currentUser, employees, companyConfig, roster, refreshData, fetchTodayShiftFromBackend, requests, applyUnifiedRequest, registerEmployeeFace } = useAppContext();
+  const [activeShiftDate, setActiveShiftDate] = useState<string>(() => getLocalDateStr());
+  const [dailyShiftData, setDailyShiftData] = useState<{
+    resolved: ResolvedShift;
+    upcomingRoster: ShiftAssignment[];
+    fetchedAt: string;
+    date: string;
+  } | null>(null);
+  const [fetchingDailyShift, setFetchingDailyShift] = useState(false);
+  const [showShiftModal, setShowShiftModal] = useState(false);
+
   const resolvedShift = useMemo(
-    () => resolveEmployeeShift(currentUser, companyConfig, roster),
-    [currentUser, companyConfig, roster]
+    () => resolveEmployeeShift(currentUser, companyConfig, roster, activeShiftDate),
+    [currentUser, companyConfig, roster, activeShiftDate]
   );
+
+  const effectiveShift = useMemo(
+    () => (dailyShiftData && dailyShiftData.date === activeShiftDate ? dailyShiftData.resolved : resolvedShift),
+    [dailyShiftData, activeShiftDate, resolvedShift]
+  );
+
+  const loadDailyShiftFromBackend = useCallback(async () => {
+    if (!currentUser) return;
+    const todayLocal = getLocalDateStr();
+    setActiveShiftDate(todayLocal);
+    setFetchingDailyShift(true);
+    try {
+      const result = await fetchTodayShiftFromBackend(todayLocal);
+      if (result) {
+        setDailyShiftData(result);
+      }
+    } catch (err) {
+      console.warn('[ProfileScreen] Daily shift fetch error:', err);
+    } finally {
+      setFetchingDailyShift(false);
+    }
+  }, [currentUser?.id, currentUser?.empCode, fetchTodayShiftFromBackend]);
+
   const [activeTab, setActiveTab] = useState<ProfileSectionTab>(initialTab || 'work');
   const [refreshing, setRefreshing] = useState(false);
   const [showMaskedData, setShowMaskedData] = useState(false);
@@ -106,6 +140,22 @@ export function ProfileScreen({
       setActiveTab(initialTab);
     }
   }, [initialTab]);
+
+  // Fetch today's shift from backend Shift Roster whenever Profile/Work opens or app returns to foreground
+  useEffect(() => {
+    if (currentUser && activeTab === 'work') {
+      loadDailyShiftFromBackend();
+    }
+  }, [currentUser?.id, activeTab, loadDailyShiftFromBackend]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && currentUser) {
+        loadDailyShiftFromBackend();
+      }
+    });
+    return () => sub.remove();
+  }, [currentUser, loadDailyShiftFromBackend]);
 
   // Profile completion status
   const profileCompletion = useMemo(() => calculateProfileCompletion(currentUser), [currentUser]);
@@ -492,13 +542,13 @@ export function ProfileScreen({
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await refreshData();
+      await Promise.all([refreshData(), loadDailyShiftFromBackend()]);
     } catch (err) {
       console.warn('[ProfileScreen] Refresh failed:', err);
     } finally {
       setRefreshing(false);
     }
-  }, [refreshData]);
+  }, [refreshData, loadDailyShiftFromBackend]);
 
   const isFaceEnrolled = Boolean(currentUser?.faceRegistered || (currentUser?.photoDataUrl && currentUser.photoDataUrl.startsWith('http')));
 
@@ -1167,16 +1217,70 @@ export function ProfileScreen({
               <Text style={[styles.infoLabel, { color: theme.textMuted }]}>Assigned Branches</Text>
               <Text style={[styles.infoVal, { color: theme.textPrimary, flex: 1, textAlign: 'right' }]}>{branchNameDisplay}</Text>
             </View>
-            <View style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}>
-              <Text style={[styles.infoLabel, { color: theme.textMuted }]}>Shift & Timings</Text>
-              <Text style={[styles.infoVal, { color: theme.textPrimary }]}>
-                {resolvedShift.displayText}
-              </Text>
-            </View>
+            <TouchableOpacity
+              style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}
+              activeOpacity={0.75}
+              onPress={() => {
+                setShowShiftModal(true);
+                loadDailyShiftFromBackend();
+              }}
+            >
+              <View style={{ flex: 1, marginRight: 8 }}>
+                <Text style={[styles.infoLabel, { color: theme.textMuted }]}>Shifts &amp; Timings</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 7,
+                      paddingVertical: 2,
+                      borderRadius: 6,
+                      backgroundColor: effectiveShift.isOff
+                        ? (theme.isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7')
+                        : effectiveShift.isFromRoster
+                        ? (theme.isDark ? 'rgba(16, 185, 129, 0.18)' : '#dcfce7')
+                        : theme.inputBg,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        fontWeight: '700',
+                        color: effectiveShift.isOff
+                          ? '#d97706'
+                          : effectiveShift.isFromRoster
+                          ? '#16a34a'
+                          : theme.textMuted,
+                      }}
+                    >
+                      {fetchingDailyShift
+                        ? 'Syncing Roster...'
+                        : effectiveShift.isOff
+                        ? 'Weekly Off • Roster'
+                        : effectiveShift.isFromRoster
+                        ? 'Shift Roster • Today'
+                        : 'Assigned Shift'}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 10, color: theme.textMuted }}>{activeShiftDate}</Text>
+                </View>
+              </View>
+              <View style={{ alignItems: 'flex-end', maxWidth: '58%' }}>
+                <Text
+                  style={[
+                    styles.infoVal,
+                    { color: effectiveShift.isOff ? '#d97706' : theme.textPrimary, textAlign: 'right' },
+                  ]}
+                >
+                  {effectiveShift.displayText}
+                </Text>
+                <Text style={{ fontSize: 10, fontWeight: '600', color: theme.primary, marginTop: 2 }}>
+                  Tap to view roster →
+                </Text>
+              </View>
+            </TouchableOpacity>
             <View style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}>
               <Text style={[styles.infoLabel, { color: theme.textMuted }]}>Grace Period</Text>
               <Text style={[styles.infoVal, { color: theme.primary }]}>
-                {resolvedShift.graceDisplayText}
+                {effectiveShift.graceDisplayText}
               </Text>
             </View>
             <View style={[styles.infoRow, { borderBottomColor: theme.cardBorder }]}>
@@ -1234,6 +1338,7 @@ export function ProfileScreen({
               <Text style={[styles.infoVal, { color: theme.textPrimary }]}>{currentUser?.email || '-'}</Text>
             </View>
             {renderEditableRow('phone', 'Personal Phone Number', currentUser?.phone, { inputType: 'phone', placeholder: '+91 98765 43210' })}
+            {renderEditableRow('whatsappNumber', 'WhatsApp Number', currentUser?.whatsappNumber, { inputType: 'phone', placeholder: 'e.g. 9876543210 / +91 98765 43210' })}
             {renderEditableRow('emergencyName', 'Emergency Contact Person', currentUser?.emergencyName, { inputType: 'text', placeholder: 'e.g. Parent / Spouse' })}
             {renderEditableRow('emergencyContact', 'Emergency Phone 1', currentUser?.emergencyContact || currentUser?.phone, { inputType: 'phone', highlightColor: '#ea580c', placeholder: '+91 98765 00000' })}
             {renderEditableRow('emergencyPhone2', 'Emergency Phone 2', currentUser?.emergencyPhone2, { inputType: 'phone', isLast: true, placeholder: '+91 98765 00000' })}
@@ -2444,6 +2549,162 @@ export function ProfileScreen({
               </View>
             </ScrollView>
           )}
+        </View>
+      </Modal>
+
+      {/* ===================================================================== */}
+      {/* MODAL: SHIFTS & TIMINGS (DAILY SHIFT ROSTER SCHEDULE) */}
+      {/* ===================================================================== */}
+      <Modal
+        visible={showShiftModal}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setShowShiftModal(false)}
+      >
+        <View style={{ flex: 1, backgroundColor: theme.bg, paddingTop: Math.max(insets.top, 16) }}>
+          <View style={[styles.modalHeader, { borderBottomColor: theme.cardBorder, borderBottomWidth: 1, paddingHorizontal: 16, paddingBottom: 12 }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.modalTitle, { color: theme.textPrimary }]}>Shifts &amp; Timings</Text>
+              <Text style={{ fontSize: 12, color: theme.textMuted, marginTop: 2 }}>
+                Live daily shift schedule fetched from Shift Roster
+              </Text>
+            </View>
+            <TouchableOpacity onPress={() => setShowShiftModal(false)} style={{ padding: 6 }}>
+              <Icon name="cross" size={20} color={theme.textPrimary} />
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+            {/* Today's Shift Highlight Card */}
+            <View
+              style={[
+                styles.infoCard,
+                {
+                  backgroundColor: theme.card,
+                  borderColor: effectiveShift.isFromRoster ? '#10b981' : theme.cardBorder,
+                  borderWidth: 1,
+                  padding: 16,
+                  marginBottom: 16,
+                },
+              ]}
+            >
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: theme.textMuted, textTransform: 'uppercase' }}>
+                  Today ({activeShiftDate})
+                </Text>
+                <View
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    backgroundColor: effectiveShift.isOff
+                      ? (theme.isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7')
+                      : effectiveShift.isFromRoster
+                      ? (theme.isDark ? 'rgba(16, 185, 129, 0.18)' : '#dcfce7')
+                      : theme.inputBg,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: '700',
+                      color: effectiveShift.isOff ? '#d97706' : effectiveShift.isFromRoster ? '#16a34a' : theme.primary,
+                    }}
+                  >
+                    {effectiveShift.isOff
+                      ? 'Weekly Off'
+                      : effectiveShift.isFromRoster
+                      ? 'Assigned in Shift Roster'
+                      : 'Default / Assigned Shift'}
+                  </Text>
+                </View>
+              </View>
+
+              <Text style={{ fontSize: 18, fontWeight: '800', color: theme.textPrimary, marginBottom: 6 }}>
+                {effectiveShift.displayText}
+              </Text>
+              <Text style={{ fontSize: 12, color: theme.primary, fontWeight: '600', marginBottom: 12 }}>
+                Grace Period: {effectiveShift.graceDisplayText}
+              </Text>
+
+              <TouchableOpacity
+                onPress={loadDailyShiftFromBackend}
+                disabled={fetchingDailyShift}
+                activeOpacity={0.75}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                  paddingVertical: 10,
+                  borderRadius: 12,
+                  backgroundColor: theme.primary,
+                  opacity: fetchingDailyShift ? 0.7 : 1,
+                }}
+              >
+                {fetchingDailyShift ? (
+                  <ActivityIndicator size="small" color="#ffffff" />
+                ) : (
+                  <Icon name="history" size={14} color="#ffffff" />
+                )}
+                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '700' }}>
+                  {fetchingDailyShift ? 'Fetching from Backend...' : 'Refresh Today’s Shift from Backend'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* 7-Day Shift Roster Schedule */}
+            <Text style={[styles.sectionTitle, { color: theme.textPrimary, marginBottom: 10 }]}>
+              7-Day Shift Roster Schedule
+            </Text>
+            <View style={[styles.infoCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+              {Array.from({ length: 7 }).map((_, idx) => {
+                const baseMs = new Date(`${activeShiftDate}T12:00:00`).getTime();
+                const dayDate = new Date(baseMs + idx * 86400000);
+                const dStr = getLocalDateStr(dayDate);
+                const dayLabel = dayDate.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+                const dayResolved = resolveEmployeeShift(
+                  currentUser,
+                  companyConfig,
+                  dailyShiftData?.upcomingRoster?.length ? dailyShiftData.upcomingRoster : roster,
+                  dStr
+                );
+
+                return (
+                  <View
+                    key={dStr}
+                    style={[
+                      styles.infoRow,
+                      {
+                        borderBottomColor: theme.cardBorder,
+                        borderBottomWidth: idx === 6 ? 0 : 1,
+                      },
+                    ]}
+                  >
+                    <View>
+                      <Text style={{ fontSize: 13, fontWeight: '700', color: idx === 0 ? theme.primary : theme.textPrimary }}>
+                        {dayLabel} {idx === 0 ? '(Today)' : ''}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: theme.textMuted, marginTop: 2 }}>
+                        {dayResolved.isFromRoster ? 'From Shift Roster' : 'Default Schedule'}
+                      </Text>
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '700',
+                        color: dayResolved.isOff ? '#d97706' : theme.textPrimary,
+                        maxWidth: '54%',
+                        textAlign: 'right',
+                      }}
+                    >
+                      {dayResolved.displayText}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          </ScrollView>
         </View>
       </Modal>
     </ScrollView>
