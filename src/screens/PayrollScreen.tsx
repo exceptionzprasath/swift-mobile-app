@@ -288,10 +288,20 @@ export function PayrollScreen({ theme }: PayrollScreenProps) {
     const prorateFactor = wd > 0 ? daysWorked / wd : 1;
 
     const fixedGross = currentUser?.fixedSalary ?? currentUser?.basic ?? 0;
-    const hourly = wd > 0 && fixedGross > 0 ? fixedGross / (wd * 8) : 0;
+    const stdShiftHours = Number(empShift?.workingHours ?? companyConfig?.workingHoursPerDay ?? 8) || 8;
+    const otMultiplier = Number(companyConfig?.otMultiplier ?? 2) || 2;
+    const hourly = wd > 0 && fixedGross > 0 ? fixedGross / (wd * stdShiftHours) : 0;
 
-    const otHours = userMonthAttendance.reduce((sum, a) => sum + (Number(a.otHours) || 0), 0);
-    const otPay = Math.round(hourly * otHours * 1.5);
+    const otHours = (currentUser as any)?.otEnabled === false
+      ? 0
+      : userMonthAttendance.reduce((sum, a: any) => {
+          const isSynthetic22 = (a.clockOut === '22:00' || a.checkOut === '22:00') && Boolean(a.isAutoClosed || a.isMissedCheckout);
+          if (isSynthetic22 || a.isMissedCheckout) return sum;
+          if (a.otStatus === 'rejected' || a.otStatus === 'pending') return sum;
+          const hrs = a.otStatus === 'approved' ? (a.otApprovedHours ?? a.otHours ?? 0) : (a.otHours ?? 0);
+          return sum + (Number(hrs) || 0);
+        }, 0);
+    const otPay = Math.round(hourly * otHours * otMultiplier);
 
     const basicPct = companyConfig?.basicPct || 20;
     const monthlyBasic = Math.round(fixedGross * (basicPct / 100));

@@ -1112,19 +1112,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return h * 60 + m;
   };
 
-  // Helper to compute hours worked
-  const calculateHoursWorked = (inTimeStr?: string, outTimeStr?: string): number => {
+  // Helper to compute hours worked safely (no 24h wrap on same-minute or minor clock drift)
+  const calculateHoursWorked = (inTimeStr?: string, outTimeStr?: string, isOvernightShift = false): number => {
     if (!inTimeStr || !outTimeStr) return 0;
     try {
-      let inMins = parseTimeStrToMinutes(inTimeStr);
-      let outMins = parseTimeStrToMinutes(outTimeStr);
+      const inMins = parseTimeStrToMinutes(inTimeStr);
+      const outMins = parseTimeStrToMinutes(outTimeStr);
       if (inMins < 0 || outMins < 0) return 0;
-      // If outMins is before inMins on a morning punch, adjust by 12 hours
-      if (inMins < 720 && outMins < inMins && (outMins + 720) < 1440) {
-        outMins += 720;
-      }
       let diffMins = outMins - inMins;
-      if (diffMins <= 0) diffMins += 24 * 60;
+      if (diffMins < 0) {
+        if (isOvernightShift || diffMins < -60) {
+          diffMins += 24 * 60;
+        } else {
+          return 0;
+        }
+      }
+      if (diffMins <= 0) return 0;
       return Math.round((diffMins / 60) * 10) / 10;
     } catch {
       return 0;
@@ -1284,7 +1287,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const useFirstLast = Boolean((companyConfig as any)?.firstInLastOutEnabled) && mergedPunches.length >= 2;
     const effectiveClockIn = existing && (useFirstLast || priorPunches.length > 0) ? (mergedPunches[0] || timeStr) : timeStr;
     const effectiveClockOut = existing && (useFirstLast || mergedPunches.length >= 2) ? mergedPunches[mergedPunches.length - 1] : undefined;
-    const effectiveHours = effectiveClockIn && effectiveClockOut ? calculateHoursWorked(effectiveClockIn, effectiveClockOut) : (existing?.hoursWorked || 0);
+    const matchedShift = ((companyConfig as any)?.shifts || []).find((s: any) => s.id === resolvedShift.id || s.id === currentUser?.shiftId) || (companyConfig as any)?.shifts?.[0];
+    const stdWorkingHrs = Number(matchedShift?.workingHours ?? (companyConfig as any)?.workingHoursPerDay ?? 8) || 8;
+    const isOvernightShift = shiftEndMins < shiftStartMins;
+    const effectiveHours = effectiveClockIn && effectiveClockOut ? calculateHoursWorked(effectiveClockIn, effectiveClockOut, isOvernightShift) : 0;
 
     const newRecord: AttendanceRecord & { punches?: string[]; otHours?: number } = {
       ...(existing || {}),
@@ -1300,7 +1306,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...(effectiveClockOut ? { clockOut: effectiveClockOut, checkOut: effectiveClockOut } : {}),
       punches: mergedPunches,
       hoursWorked: effectiveHours,
-      otHours: effectiveHours > 9 ? Math.round((effectiveHours - 9) * 10) / 10 : 0,
+      otHours: effectiveClockOut && effectiveHours > stdWorkingHrs ? Math.round((effectiveHours - stdWorkingHrs) * 10) / 10 : 0,
       status: existing ? existing.status : computedStatus,
       punctuality: existing ? (existing.punctuality || punctualityTag) : punctualityTag,
       lateBy: existing ? existing.lateBy : lateByMinutes,
@@ -1377,15 +1383,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (prevIn && !priorPunches.includes(prevIn)) priorPunches.push(prevIn);
       if (prevOut && !priorPunches.includes(prevOut)) priorPunches.push(prevOut);
       const mergedPunches = priorPunches.includes(timeStr) ? priorPunches : [...priorPunches, timeStr];
-
       const checkInTime = mergedPunches[0] || prevIn || timeStr;
       const outTime = mergedPunches[mergedPunches.length - 1] || timeStr;
-      const hours = calculateHoursWorked(checkInTime, outTime);
 
       const resolvedShift = resolveEmployeeShift(currentUser, companyConfig, roster);
+      const matchedOutShift = ((companyConfig as any)?.shifts || []).find((s: any) => s.id === resolvedShift.id || s.id === currentUser?.shiftId) || (companyConfig as any)?.shifts?.[0];
+      const stdOutHours = Number(matchedOutShift?.workingHours ?? (companyConfig as any)?.workingHoursPerDay ?? 8) || 8;
+      const shiftStartOutMins = parseTimeStrToMinutes(resolvedShift.start);
       const shiftEndStr = resolvedShift.end || '18:00';
       const [endH, endM] = shiftEndStr.split(':').map((x: string) => parseInt(x, 10) || 0);
       const shiftEndMins = endH * 60 + endM;
+      const isOvernightOutShift = shiftStartOutMins >= 0 && shiftEndMins < shiftStartOutMins;
+      const hours = calculateHoursWorked(checkInTime, outTime, isOvernightOutShift);
       const currentMins = d.getHours() * 60 + d.getMinutes();
       const isEarlyOut = !resolvedShift.isFlexibleGrace && shiftEndMins > 0 && currentMins < shiftEndMins;
       const earlyOutByMins = isEarlyOut ? shiftEndMins - currentMins : undefined;
@@ -1411,7 +1420,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clockIn: checkInTime,
         punches: mergedPunches,
         hoursWorked: hours,
-        otHours: hours > 9 ? Math.round((hours - 9) * 10) / 10 : 0,
+        otHours: hours > stdOutHours ? Math.round((hours - stdOutHours) * 10) / 10 : 0,
         status: newStatus,
         isEarlyOut,
         earlyOutBy: earlyOutByMins,

@@ -103,7 +103,8 @@ interface AttendanceScreenProps {
 
 export function AttendanceScreen({ theme }: AttendanceScreenProps) {
   const { currentUser, clockIn, clockOut, attendance, isClockedIn, companyConfig, refreshData, roster, holidays = [], leaves = [], applyLeave, applyUnifiedRequest } = useAppContext();
-  const [activeTab, setActiveTab] = useState<'punch' | 'calendar'>('punch');
+  const [activeTab, setActiveTab] = useState<'punch' | 'calendar' | 'history'>('punch');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'multi' | 'ot'>('all');
   const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
   const [refreshing, setRefreshing] = useState(false);
 
@@ -781,6 +782,16 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     [companyConfig, currentUser, leaves, holidays, roster]
   );
 
+  const userApprovedLeaves = useMemo(() => {
+    return (leaves || []).filter((l: any) => {
+      const matchId = l.employeeId === currentUser?.id;
+      const matchCode = currentUser?.empCode && (l.employeeId === currentUser.empCode || l.empCode === currentUser.empCode);
+      const matchName = currentUser?.name && l.employeeName && l.employeeName.trim().toLowerCase() === currentUser.name.trim().toLowerCase();
+      const isApproved = String(l.status || '').trim().toLowerCase() === 'approved';
+      return (matchId || matchCode || matchName) && isApproved;
+    });
+  }, [leaves, currentUser]);
+
   const monthDaysList = useMemo(() => {
     const todayStr = `${todayYearNum}-${String(todayMonthNum + 1).padStart(2, '0')}-${String(todayDateNum).padStart(2, '0')}`;
     return Array.from({ length: daysInSelectedMonthCount }, (_, i) => {
@@ -830,22 +841,53 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
       let isEarlyCheckout = false;
       let earlyCheckoutMins = 0;
 
-      const rawPunches =
-        existingRec && Array.isArray((existingRec as any).punches)
-          ? ((existingRec as any).punches as string[]).filter(Boolean)
-          : [];
-      const useFirstLastMobile = Boolean((companyConfig as any)?.firstInLastOutEnabled) && rawPunches.length >= 2;
+      const punchMinuteMap = new Map<number, string>();
+      const addCandidatePunch = (raw?: string) => {
+        if (!raw) return;
+        const trimmed = String(raw).trim();
+        if (!trimmed) return;
+        const isSyntheticAuto =
+          trimmed === '22:00' &&
+          Boolean(existingRec?.isAutoClosed || existingRec?.isMissedCheckout || (existingRec as any)?.autoCloseReason);
+        if (isSyntheticAuto) return;
+        const mins = parseTimeToMinutes(trimmed);
+        if (mins < 0) return;
+        if (!punchMinuteMap.has(mins)) punchMinuteMap.set(mins, trimmed);
+      };
+      if (existingRec) {
+        if (Array.isArray((existingRec as any).punches)) {
+          (existingRec as any).punches.forEach((p: any) => {
+            const t = typeof p === 'string' ? p : p?.time;
+            addCandidatePunch(t);
+          });
+        }
+        addCandidatePunch(existingRec.clockIn || existingRec.checkIn);
+        addCandidatePunch(existingRec.clockOut || existingRec.checkOut);
+      }
+      const rawPunches = Array.from(punchMinuteMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, t]) => t);
+      const isFiloCompany = Boolean((companyConfig as any)?.firstInLastOutEnabled);
+      const useFirstLastMobile = isFiloCompany && rawPunches.length >= 2;
       const rawIn = !existingRec
         ? undefined
         : useFirstLastMobile
         ? rawPunches[0]
-        : existingRec.clockIn || existingRec.checkIn;
+        : existingRec.clockIn || existingRec.checkIn || rawPunches[0];
       const rawOut = !existingRec
         ? undefined
         : useFirstLastMobile
         ? rawPunches[rawPunches.length - 1]
-        : existingRec.clockOut || existingRec.checkOut;
+        : existingRec.clockOut || existingRec.checkOut || (rawPunches.length >= 2 ? rawPunches[rawPunches.length - 1] : undefined);
       const bridgedEntry = !rawIn ? bridgedHolidayMap.get(dateStr) : undefined;
+      const isSyntheticOut = Boolean(rawOut === '22:00' && Boolean(existingRec?.isAutoClosed || existingRec?.isMissedCheckout || (existingRec as any)?.autoCloseReason));
+      const effectiveOutClean = rawOut && !isSyntheticOut && !existingRec?.isMissedCheckout ? rawOut : undefined;
+      let liveElapsedMins = 0;
+      if (dateStr === todayStr && rawIn && !effectiveOutClean && inMins >= 0) {
+        const curDate = new Date();
+        const nowMins = curDate.getHours() * 60 + curDate.getMinutes();
+        liveElapsedMins = nowMins >= inMins ? nowMins - inMins : (nowMins + 1440 - inMins);
+      }
 
       if (existingRec && rawIn) {
         inMins = parseTimeToMinutes(rawIn);
@@ -1016,10 +1058,16 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
         lateComingMins,
         excessStayMins,
         shortfallMins,
+        allPunches: rawPunches,
+        effectiveIn: rawIn,
+        effectiveOut: effectiveOutClean,
+        liveElapsedMins,
+        usedFirstInLastOut: isFiloCompany && rawPunches.length > 2,
+        ignoredIntermediateCount: isFiloCompany && rawPunches.length > 2 ? rawPunches.length - 2 : 0,
         hasValidation: Boolean(existingRec?.faceVerified || rawOut || existingRec?.regularized),
       };
     });
-  }, [selectedYear, selectedMonth, userLogs, roster, holidays, leaves, currentUser, assignedShift, daysInSelectedMonthCount, todayYearNum, todayMonthNum, todayDateNum]);
+  }, [selectedYear, selectedMonth, userLogs, roster, holidays, leaves, currentUser, assignedShift, companyConfig, bridgedHolidayMap, userApprovedLeaves, daysInSelectedMonthCount, todayYearNum, todayMonthNum, todayDateNum]);
 
   const calendarWeeks = useMemo(() => {
     const padBefore = firstDayOfWeek; // 0: Sun, 1: Mon, ..., 6: Sat
@@ -1058,15 +1106,25 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     return { excessStay: formatDuration(totalExcessMins), shortfall: formatDuration(totalShortfallMins), difference: formatDuration(totalExcessMins - totalShortfallMins), presentCount, totalOtHours: Math.round(totalOtHours * 10) / 10 };
   }, [monthDaysList]);
 
-  const userApprovedLeaves = useMemo(() => {
-    return (leaves || []).filter((l: any) => {
-      const matchId = l.employeeId === currentUser?.id;
-      const matchCode = currentUser?.empCode && (l.employeeId === currentUser.empCode || l.empCode === currentUser.empCode);
-      const matchName = currentUser?.name && l.employeeName && l.employeeName.trim().toLowerCase() === currentUser.name.trim().toLowerCase();
-      const isApproved = String(l.status || '').trim().toLowerCase() === 'approved';
-      return (matchId || matchCode || matchName) && isApproved;
-    });
-  }, [leaves, currentUser]);
+  const historyDayEntries = useMemo(() => {
+    const withPunches = monthDaysList
+      .filter((d) => d.allPunches.length > 0 || Boolean(d.existingRec))
+      .sort((a, b) => b.dateStr.localeCompare(a.dateStr));
+    const totalWorkedMins = withPunches.reduce((sum, d) => sum + (d.effectiveMins || 0), 0);
+    const totalPunchCount = withPunches.reduce((sum, d) => sum + d.allPunches.length, 0);
+    const filtered =
+      historyFilter === 'multi'
+        ? withPunches.filter((d) => d.allPunches.length > 2)
+        : historyFilter === 'ot'
+        ? withPunches.filter((d) => (d.existingRec?.otHours && Number(d.existingRec.otHours) > 0) || d.excessStayMins > 0)
+        : withPunches;
+    return {
+      all: withPunches,
+      filtered,
+      totalWorkedMins,
+      totalPunchCount,
+    };
+  }, [monthDaysList, historyFilter]);
 
   // Dynamic Leave Types from company settings (backend config)
   const isPaidLeaveEligible = currentUser?.leaveApplyEligible !== false;
@@ -1286,16 +1344,27 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
     }
   };
 
-  const otTotalBonusPay = monthlyMetrics.totalOtHours * ((currentUser?.basic || 45000) / 180) * 1.5;
+  const matchedMobShift = ((companyConfig as any)?.shifts || []).find((s: any) => s.id === assignedShift?.id || s.id === currentUser?.shiftId) || (companyConfig as any)?.shifts?.[0];
+  const mobStdDays = Number(matchedMobShift?.workingDaysPerMonth ?? companyConfig?.workingDaysPerMonth ?? 26) || 26;
+  const mobStdHours = Number(matchedMobShift?.workingHours ?? (companyConfig as any)?.workingHoursPerDay ?? 8) || 8;
+  const mobOtMult = Number((companyConfig as any)?.otMultiplier ?? 2) || 2;
+  const otTotalBonusPay = monthlyMetrics.totalOtHours * ((currentUser?.fixedSalary ?? currentUser?.basic ?? 0) / (mobStdDays * mobStdHours)) * mobOtMult;
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
       <View style={[styles.tabToggleRow, { backgroundColor: theme.inputBg }]}>
         <TouchableOpacity style={[styles.subTab, activeTab === 'punch' && { backgroundColor: theme.primary }]} onPress={() => setActiveTab('punch')}>
-          <Text style={[styles.subTabText, { color: theme.textMuted }, activeTab === 'punch' && { color: '#ffffff' }]}>Face Punch</Text>
+          <Text numberOfLines={1} style={[styles.subTabText, { color: theme.textMuted }, activeTab === 'punch' && { color: '#ffffff' }]}>Face Punch</Text>
         </TouchableOpacity>
         <TouchableOpacity style={[styles.subTab, activeTab === 'calendar' && { backgroundColor: theme.primary }]} onPress={() => setActiveTab('calendar')}>
-          <Text style={[styles.subTabText, { color: theme.textMuted }, activeTab === 'calendar' && { color: '#ffffff' }]}>Calendar & Overtime</Text>
+          <Text numberOfLines={1} style={[styles.subTabText, { color: theme.textMuted }, activeTab === 'calendar' && { color: '#ffffff' }]}>Calendar & OT</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.subTab, { flexDirection: 'row', justifyContent: 'center', gap: 4 }, activeTab === 'history' && { backgroundColor: theme.primary }]}
+          onPress={() => setActiveTab('history')}
+        >
+          <Icon name="history" size={13} color={activeTab === 'history' ? '#ffffff' : theme.textMuted} />
+          <Text numberOfLines={1} style={[styles.subTabText, { color: theme.textMuted }, activeTab === 'history' && { color: '#ffffff' }]}>History</Text>
         </TouchableOpacity>
       </View>
 
@@ -1628,7 +1697,7 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
               </TouchableOpacity>
             </View>
           </View>
-        ) : (
+        ) : activeTab === 'calendar' ? (
           <View>
             {/* Quick Apply Action Row */}
             <View style={[styles.applyHeaderCard, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
@@ -1940,7 +2009,285 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
               </View>
             </View>
           </View>
-        )}
+        ) : activeTab === 'history' ? (
+          <View>
+            {/* Month Switcher */}
+            <View style={[styles.walletMonthHeader, { backgroundColor: theme.card, borderColor: theme.cardBorder }]}>
+              <TouchableOpacity style={styles.monthNavBtn} onPress={handlePrevMonth}><Icon name="chevron-left" size={16} color={theme.primary} /></TouchableOpacity>
+              <TouchableOpacity style={[styles.todayChip, { backgroundColor: theme.inputBg }]} onPress={handleTodayMonth}><Text style={[styles.todayChipText, { color: theme.textPrimary }]}>Today</Text></TouchableOpacity>
+              <Text style={[styles.walletMonthTitle, { color: theme.primary }]}>{monthNames[selectedMonth]} {selectedYear}</Text>
+              <TouchableOpacity style={styles.monthNavBtn} onPress={onRefresh}><Icon name="sparkles" size={14} color={theme.primary} /></TouchableOpacity>
+              <TouchableOpacity style={styles.monthNavBtn} onPress={handleNextMonth}><Icon name="chevron-right" size={16} color={theme.primary} /></TouchableOpacity>
+            </View>
+
+            {/* First IN / Last OUT Rule + Monthly Hours Summary */}
+            <View style={[styles.calendarCard, { backgroundColor: theme.card, borderColor: theme.cardBorder, marginBottom: 12 }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                  <Icon name="history" size={16} color={theme.primary} />
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: theme.textPrimary }}>
+                    Daily Punch & Work Hours History
+                  </Text>
+                </View>
+                <View
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 8,
+                    backgroundColor: (companyConfig as any)?.firstInLastOutEnabled ? '#0d948818' : theme.inputBg,
+                    borderWidth: 1,
+                    borderColor: (companyConfig as any)?.firstInLastOutEnabled ? '#0d948845' : theme.cardBorder,
+                  }}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: '800', color: (companyConfig as any)?.firstInLastOutEnabled ? theme.primary : theme.textMuted }}>
+                    {(companyConfig as any)?.firstInLastOutEnabled ? 'First IN / Last OUT' : 'Standard Mode'}
+                  </Text>
+                </View>
+              </View>
+
+              {(companyConfig as any)?.firstInLastOutEnabled && (
+                <Text style={{ fontSize: 11, color: theme.textMuted, marginBottom: 10 }}>
+                  When more than 2 punches are recorded in a day, only your First IN and Last OUT count toward total hours worked & payroll.
+                </Text>
+              )}
+
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <View style={{ flex: 1, backgroundColor: theme.inputBg, borderRadius: 10, padding: 10 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '700', color: theme.textMuted }}>TOTAL WORKED</Text>
+                  <Text style={{ fontSize: 15, fontWeight: '900', color: theme.textPrimary, marginTop: 2 }}>
+                    {Math.floor(historyDayEntries.totalWorkedMins / 60)}h {historyDayEntries.totalWorkedMins % 60}m
+                  </Text>
+                </View>
+                <View style={{ flex: 1, backgroundColor: theme.inputBg, borderRadius: 10, padding: 10 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '700', color: theme.textMuted }}>DAYS PUNCHED</Text>
+                  <Text style={{ fontSize: 15, fontWeight: '900', color: theme.textPrimary, marginTop: 2 }}>
+                    {historyDayEntries.all.length} Days
+                  </Text>
+                </View>
+                <View style={{ flex: 1, backgroundColor: theme.inputBg, borderRadius: 10, padding: 10 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '700', color: theme.textMuted }}>PUNCH LOGS</Text>
+                  <Text style={{ fontSize: 15, fontWeight: '900', color: theme.primary, marginTop: 2 }}>
+                    {historyDayEntries.totalPunchCount} Punches
+                  </Text>
+                </View>
+              </View>
+
+              {/* Filter Chips */}
+              <View style={{ flexDirection: 'row', gap: 6, marginTop: 10 }}>
+                {[
+                  { id: 'all' as const, label: `All (${historyDayEntries.all.length})` },
+                  { id: 'multi' as const, label: 'Multi-Punch (>2)' },
+                  { id: 'ot' as const, label: 'With OT' },
+                ].map((chip) => {
+                  const active = historyFilter === chip.id;
+                  return (
+                    <TouchableOpacity
+                      key={chip.id}
+                      onPress={() => setHistoryFilter(chip.id)}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 14,
+                        backgroundColor: active ? theme.primary : theme.inputBg,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: active ? '#ffffff' : theme.textMuted }}>
+                        {chip.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+
+            {/* Day-by-Day Punch History List */}
+            {historyDayEntries.filtered.length === 0 ? (
+              <View style={[styles.calendarCard, { backgroundColor: theme.card, borderColor: theme.cardBorder, alignItems: 'center', paddingVertical: 28 }]}>
+                <Icon name="clock" size={28} color={theme.textMuted} />
+                <Text style={{ fontSize: 13, fontWeight: '700', color: theme.textPrimary, marginTop: 8 }}>
+                  No Punch History Found
+                </Text>
+                <Text style={{ fontSize: 11, color: theme.textMuted, marginTop: 3, textAlign: 'center' }}>
+                  No recorded punches match this filter in {monthNames[selectedMonth]} {selectedYear}.
+                </Text>
+              </View>
+            ) : (
+              historyDayEntries.filtered.map((item) => {
+                const isFilo = Boolean((companyConfig as any)?.firstInLastOutEnabled);
+                const punches = item.allPunches || [];
+                const displayWorkedMins = item.effectiveMins > 0 ? item.effectiveMins : item.liveElapsedMins;
+                const workedHrs = Math.floor(displayWorkedMins / 60);
+                const workedRemMins = displayWorkedMins % 60;
+                const workedDisplay =
+                  displayWorkedMins > 0
+                    ? `${workedHrs}h ${workedRemMins}m${item.effectiveMins === 0 && item.liveElapsedMins > 0 ? ' (Live)' : ''}`
+                    : '0h 0m';
+                const dateLabel = new Date(item.dateStr + 'T12:00:00Z').toLocaleDateString('en-US', {
+                  weekday: 'short',
+                  month: 'short',
+                  day: 'numeric',
+                });
+                const statusBadgeText =
+                  item.effectiveMins === 0 && item.liveElapsedMins > 0
+                    ? 'Working'
+                    : item.primaryStatus === 'present'
+                    ? 'Present'
+                    : item.primaryStatus === 'absent_late' || item.primaryStatus === 'absent_early'
+                    ? 'Half-Day'
+                    : item.primaryStatus === 'absent_both' || item.primaryStatus === 'absent_unmarked'
+                    ? 'Absent'
+                    : 'Recorded';
+                const statusColor =
+                  statusBadgeText === 'Present' || statusBadgeText === 'Working'
+                    ? '#16a34a'
+                    : statusBadgeText === 'Half-Day'
+                    ? '#ea580c'
+                    : statusBadgeText === 'Absent'
+                    ? '#ef4444'
+                    : theme.textMuted;
+
+                return (
+                  <TouchableOpacity
+                    key={item.dateStr}
+                    activeOpacity={0.85}
+                    onPress={() => setSelectedDayDetails(item)}
+                    style={[
+                      styles.calendarCard,
+                      { backgroundColor: theme.card, borderColor: theme.cardBorder, marginBottom: 12, padding: 14 },
+                    ]}
+                  >
+                    {/* Header Row */}
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                      <View>
+                        <Text style={{ fontSize: 14, fontWeight: '800', color: theme.textPrimary }}>{dateLabel}</Text>
+                        <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                          {item.shiftName} ({item.shiftStart} - {item.shiftEnd})
+                        </Text>
+                      </View>
+                      <View style={{ alignItems: 'flex-end', gap: 4 }}>
+                        <View style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8, backgroundColor: `${statusColor}18` }}>
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: statusColor }}>{statusBadgeText}</Text>
+                        </View>
+                        <Text style={{ fontSize: 10, fontWeight: '700', color: theme.textMuted }}>
+                          {punches.length} {punches.length === 1 ? 'Punch' : 'Punches'}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {/* Effective First IN / Last OUT / Worked Summary */}
+                    <View style={{ flexDirection: 'row', gap: 8, backgroundColor: theme.inputBg, borderRadius: 10, padding: 10, marginBottom: 10 }}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 9.5, fontWeight: '700', color: theme.textMuted }}>
+                          {isFilo ? 'FIRST IN' : 'CHECK-IN'}
+                        </Text>
+                        <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#16a34a', marginTop: 2 }}>
+                          {item.effectiveIn ? format12Hour(item.effectiveIn) : '--'}
+                        </Text>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 9.5, fontWeight: '700', color: theme.textMuted }}>
+                          {isFilo ? 'LAST OUT' : 'CHECK-OUT'}
+                        </Text>
+                        <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#0284c7', marginTop: 2 }}>
+                          {item.effectiveOut
+                            ? format12Hour(item.effectiveOut)
+                            : item.liveElapsedMins > 0
+                            ? 'Active'
+                            : '--'}
+                        </Text>
+                      </View>
+                      <View style={{ flex: 1, alignItems: 'flex-end' }}>
+                        <Text style={{ fontSize: 9.5, fontWeight: '700', color: theme.textMuted }}>HOURS WORKED</Text>
+                        <Text style={{ fontSize: 12.5, fontWeight: '900', color: theme.textPrimary, marginTop: 2 }}>
+                          {workedDisplay}
+                        </Text>
+                        {item.excessStayStr && (
+                          <Text style={{ fontSize: 9.5, fontWeight: '800', color: theme.primary }}>
+                            OT: {item.excessStayStr}
+                          </Text>
+                        )}
+                      </View>
+                    </View>
+
+                    {/* Individual Punches List */}
+                    {punches.length > 0 && (
+                      <View style={{ borderTopWidth: 1, borderTopColor: theme.cardBorder, paddingTop: 8, gap: 6 }}>
+                        {punches.map((pTime: string, idx: number) => {
+                          const isFirst = idx === 0;
+                          const isLast = idx === punches.length - 1 && punches.length >= 2;
+                          const isIgnored = isFilo && !isFirst && !isLast;
+                          const prevMins = idx > 0 ? parseTimeToMinutes(punches[idx - 1]) : -1;
+                          const curMins = parseTimeToMinutes(pTime);
+                          const diffMins =
+                            prevMins >= 0 && curMins >= 0
+                              ? curMins >= prevMins
+                                ? curMins - prevMins
+                                : curMins + 1440 - prevMins
+                              : 0;
+                          const tagText = isFirst
+                            ? isFilo
+                              ? 'FIRST IN · COUNTED'
+                              : 'CHECK-IN'
+                            : isLast
+                            ? isFilo
+                              ? 'LAST OUT · COUNTED'
+                              : 'CHECK-OUT'
+                            : isIgnored
+                            ? 'INTERMEDIATE · IGNORED'
+                            : `PUNCH #${idx + 1}`;
+                          const tagColor = isFirst
+                            ? '#16a34a'
+                            : isLast
+                            ? '#0284c7'
+                            : isIgnored
+                            ? '#d97706'
+                            : theme.textMuted;
+
+                          return (
+                            <View
+                              key={`${item.dateStr}-p-${idx}`}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                paddingVertical: 3,
+                                opacity: isIgnored ? 0.65 : 1,
+                              }}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <Text style={{ fontSize: 10.5, fontWeight: '800', color: theme.textMuted, width: 22 }}>
+                                  #{idx + 1}
+                                </Text>
+                                <Text
+                                  style={{
+                                    fontSize: 12.5,
+                                    fontWeight: '800',
+                                    color: theme.textPrimary,
+                                    textDecorationLine: isIgnored ? 'line-through' : 'none',
+                                  }}
+                                >
+                                  {format12Hour(pTime)}
+                                </Text>
+                                {idx > 0 && diffMins > 0 && (
+                                  <Text style={{ fontSize: 10, color: theme.textMuted }}>
+                                    (+{Math.floor(diffMins / 60)}h {diffMins % 60}m)
+                                  </Text>
+                                )}
+                              </View>
+                              <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: `${tagColor}18` }}>
+                                <Text style={{ fontSize: 9.5, fontWeight: '800', color: tagColor }}>{tagText}</Text>
+                              </View>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    )}
+                  </TouchableOpacity>
+                );
+              })
+            )}
+          </View>
+        ) : null}
       </ScrollView>
 
       {/* DAY INSPECTION MODAL */}
@@ -2039,6 +2386,32 @@ export function AttendanceScreen({ theme }: AttendanceScreenProps) {
                 <View style={styles.modalDetailRow}>
                   <Text style={[styles.modalDetailLabel, { color: theme.textMuted }]}>Effective Work Time:</Text>
                   <Text style={[styles.modalDetailValue, { color: '#16a34a', fontWeight: '800' }]}>{selectedDayDetails?.effectiveHoursStr}</Text>
+                </View>
+              )}
+
+              {Array.isArray(selectedDayDetails?.allPunches) && selectedDayDetails.allPunches.length > 0 && (
+                <View style={{ marginTop: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: theme.cardBorder }}>
+                  <Text style={{ fontSize: 11, fontWeight: '800', color: theme.textPrimary, marginBottom: 4 }}>
+                    Day Punch Logs ({selectedDayDetails.allPunches.length})
+                    {Boolean((companyConfig as any)?.firstInLastOutEnabled) && selectedDayDetails.allPunches.length > 2
+                      ? ' · First IN / Last OUT'
+                      : ''}
+                  </Text>
+                  {selectedDayDetails.allPunches.map((pTime: string, idx: number) => {
+                    const isFirst = idx === 0;
+                    const isLast = idx === selectedDayDetails.allPunches.length - 1 && selectedDayDetails.allPunches.length >= 2;
+                    const isIgnored = Boolean((companyConfig as any)?.firstInLastOutEnabled) && !isFirst && !isLast;
+                    return (
+                      <View key={`modal-p-${idx}`} style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 2 }}>
+                        <Text style={{ fontSize: 11.5, fontWeight: '700', color: isIgnored ? theme.textMuted : theme.textPrimary }}>
+                          #{idx + 1} · {format12Hour(pTime)}
+                        </Text>
+                        <Text style={{ fontSize: 10, fontWeight: '800', color: isFirst ? '#16a34a' : isLast ? '#0284c7' : '#d97706' }}>
+                          {isFirst ? 'FIRST IN' : isLast ? 'LAST OUT' : isIgnored ? 'IGNORED (FILO)' : 'PUNCH'}
+                        </Text>
+                      </View>
+                    );
+                  })}
                 </View>
               )}
 
